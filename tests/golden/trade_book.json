@@ -1,0 +1,28 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": [
+    {
+      "exchange": "NSE",
+      "producttype": "INTRADAY",
+      "tradingsymbol": "RELIANCE-EQ",
+      "instrumenttype": "",
+      "symbolgroup": "EQ",
+      "strikeprice": -1.0,
+      "optiontype": "",
+      "expirydate": "",
+      "marketlot": "1",
+      "precision": "2",
+      "multiplier": "-1",
+      "tradevalue": 14725.0,
+      "transactiontype": "BUY",
+      "fillprice": 2945.0,
+      "fillsize": "5",
+      "orderid": "201020000000081",
+      "fillid": "90001122",
+      "filltime": "10:45:00",
+      "symboltoken": "2885"
+    }
+  ]
+}

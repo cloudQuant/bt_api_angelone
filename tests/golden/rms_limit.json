@@ -1,0 +1,21 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": {
+    "net": "245000.50",
+    "availablecash": "250000.00",
+    "availableintradaypayin": "10000.00",
+    "availablelimitmargin": "245000.50",
+    "collateral": "15000.00",
+    "m2munrealized": "1250.25",
+    "m2mrealized": "420.00",
+    "utiliseddebits": "29999.50",
+    "utilisedspan": "20000.00",
+    "utilisedoptionpremium": "0.00",
+    "utilisedholdingsales": "0.00",
+    "utilisedexposure": "9999.50",
+    "utilisedturnover": "0.00",
+    "utilisedpayout": "0.00"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": [
+    {
+      "exchange": "NSE",
+      "tradingsymbol": "SBIN-EQ",
+      "symboltoken": "3045"
+    }
+  ]
+}

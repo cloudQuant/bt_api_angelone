@@ -1,0 +1,57 @@
+[
+  {
+    "token": "3045",
+    "symbol": "SBIN-EQ",
+    "name": "SBIN",
+    "expiry": "",
+    "strike": "-1.000000",
+    "lotsize": "1",
+    "instrumenttype": "",
+    "exch_seg": "NSE",
+    "tick_size": "5.000000"
+  },
+  {
+    "token": "108725",
+    "symbol": "UPL25MAR21570CE",
+    "name": "UPL",
+    "expiry": "25MAR2021",
+    "strike": "57000.000000",
+    "lotsize": "1300",
+    "instrumenttype": "OPTSTK",
+    "exch_seg": "NFO",
+    "tick_size": "5.000000"
+  },
+  {
+    "token": "1234",
+    "symbol": "USDINR25JAN24FUT",
+    "name": "USDINR",
+    "expiry": "25JAN2024",
+    "strike": "-1.000000",
+    "lotsize": "1",
+    "instrumenttype": "FUTCUR",
+    "exch_seg": "CDS",
+    "tick_size": "25000.000000"
+  },
+  {
+    "token": "99926000",
+    "symbol": "Nifty 50",
+    "name": "NIFTY",
+    "expiry": "",
+    "strike": "0.000000",
+    "lotsize": "0",
+    "instrumenttype": "AMXIDX",
+    "exch_seg": "NSE",
+    "tick_size": "0.000000"
+  },
+  {
+    "token": "777001",
+    "symbol": "GUARSEED25JANFUT",
+    "name": "GUARSEED",
+    "expiry": "25JAN2024",
+    "strike": "-1.000000",
+    "lotsize": "5",
+    "instrumenttype": "FUTCOM",
+    "exch_seg": "NCDEX",
+    "tick_size": "100.000000"
+  }
+]

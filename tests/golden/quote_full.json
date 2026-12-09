@@ -1,0 +1,50 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": {
+    "fetched": [
+      {
+        "exchange": "NSE",
+        "tradingSymbol": "SBIN-EQ",
+        "symbolToken": "3045",
+        "ltp": 568.25,
+        "open": 567.0,
+        "high": 570.1,
+        "low": 565.5,
+        "close": 566.8,
+        "lastTradeQty": 10,
+        "exchFeedTime": "21-Jun-2023 10:46:10",
+        "exchTradeTime": "21-Jun-2023 10:46:09",
+        "netChange": 1.45,
+        "percentChange": 0.26,
+        "avgPrice": 568.12,
+        "tradeVolume": 3741225,
+        "opnInterest": 0,
+        "lowerCircuit": 510.15,
+        "upperCircuit": 623.45,
+        "totBuyQuan": 582400,
+        "totSellQuan": 612310,
+        "52WeekLow": 499.35,
+        "52WeekHigh": 629.55,
+        "depth": {
+          "buy": [
+            {"price": 568.2, "quantity": 511, "orders": 2},
+            {"price": 568.15, "quantity": 918, "orders": 4},
+            {"price": 568.1, "quantity": 1240, "orders": 7},
+            {"price": 568.05, "quantity": 645, "orders": 3},
+            {"price": 568.0, "quantity": 2100, "orders": 11}
+          ],
+          "sell": [
+            {"price": 568.25, "quantity": 410, "orders": 3},
+            {"price": 568.3, "quantity": 790, "orders": 5},
+            {"price": 568.35, "quantity": 1050, "orders": 6},
+            {"price": 568.4, "quantity": 830, "orders": 4},
+            {"price": 568.45, "quantity": 1500, "orders": 9}
+          ]
+        }
+      }
+    ],
+    "unfetched": []
+  }
+}

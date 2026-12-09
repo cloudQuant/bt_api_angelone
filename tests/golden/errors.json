@@ -1,0 +1,44 @@
+{
+  "invalid_token": {
+    "status": false,
+    "message": "Invalid Token",
+    "errorcode": "AG8001",
+    "data": null
+  },
+  "session_expired": {
+    "status": false,
+    "message": "AMX Session Expired",
+    "errorcode": "AB1010",
+    "data": null
+  },
+  "ordertag_too_long": {
+    "status": false,
+    "message": "ordertag length should be less than 20 characters",
+    "errorcode": "AB4008",
+    "data": null
+  },
+  "robo_blocked": {
+    "status": false,
+    "message": "ROBO order is blocked",
+    "errorcode": "AB2002",
+    "data": null
+  },
+  "invalid_variety": {
+    "status": false,
+    "message": "Invalid Order Variety",
+    "errorcode": "AB1008",
+    "data": null
+  },
+  "internal_server_ambiguous": {
+    "status": false,
+    "message": "Something went wrong, please try after sometime",
+    "errorcode": "AB1004",
+    "data": null
+  },
+  "amx_ambiguous": {
+    "status": false,
+    "message": "AMX Error",
+    "errorcode": "AB1007",
+    "data": null
+  }
+}

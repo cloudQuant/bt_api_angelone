@@ -1,0 +1,15 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": {
+    "exchange": "NSE",
+    "tradingsymbol": "SBIN-EQ",
+    "symboltoken": "3045",
+    "open": "567.0",
+    "high": "570.1",
+    "low": "565.5",
+    "close": "566.8",
+    "ltp": "568.25"
+  }
+}

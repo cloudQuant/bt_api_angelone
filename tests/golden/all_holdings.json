@@ -1,0 +1,34 @@
+{
+  "status": true,
+  "message": "SUCCESS",
+  "errorcode": "",
+  "data": {
+    "holdings": [
+      {
+        "tradingsymbol": "INFY-EQ",
+        "exchange": "NSE",
+        "isin": "INE009A01021",
+        "t1quantity": 0,
+        "realisedquantity": 15,
+        "quantity": 15,
+        "authorisedquantity": 15,
+        "product": "DELIVERY",
+        "collateralquantity": null,
+        "collateraltype": null,
+        "haircut": 0.0,
+        "averageprice": 1780.5,
+        "ltp": 1845.0,
+        "symboltoken": "1594",
+        "close": 1830.0,
+        "profitandloss": 967.5,
+        "pnlpercentage": 3.62
+      }
+    ],
+    "totalholding": {
+      "totalholdingvalue": 27675,
+      "totalinvvalue": 26707,
+      "totalprofitandloss": 967.5,
+      "totalpnlpercentage": 3.62
+    }
+  }
+}
