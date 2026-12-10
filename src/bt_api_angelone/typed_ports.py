@@ -115,18 +115,20 @@ class AngelOneAccountSessionAdapter(AccountSessionPort):
                 return False
             try:
                 ok = self._check_profile_once()
-                if (
-                    not ok
-                    and self._auto_refresh_on_expiry
-                    and self._feed.has_refresh_token()
-                    and self.refresh_and_bump()
-                ):
-                    ok = self._check_profile_once()
-                self._verified_ok = ok
-                return ok
             except Exception:
-                self._verified_ok = False
-                return False
+                ok = False
+            if (
+                not ok
+                and self._auto_refresh_on_expiry
+                and self._feed.has_refresh_token()
+                and self.refresh_and_bump()
+            ):
+                try:
+                    ok = self._check_profile_once()
+                except Exception:
+                    ok = False
+            self._verified_ok = ok
+            return ok
 
     def is_ready(self) -> bool:
         with self._lock:
@@ -136,7 +138,7 @@ class AngelOneAccountSessionAdapter(AccountSessionPort):
 
 
 class AngelOneMarketSessionAdapter(MarketSessionProviderPort):
-    """Market data session readiness port checking stream health or verified feed session."""
+    """Market data session readiness port checking both verified feed session and stream health."""
 
     def __init__(
         self,
@@ -147,11 +149,15 @@ class AngelOneMarketSessionAdapter(MarketSessionProviderPort):
         self._stream = stream
 
     def is_market_ready(self) -> bool:
-        if self._feed.is_closed:
+        if (
+            self._feed.is_closed
+            or not self._feed.is_connected()
+            or not self._feed.has_credentials()
+        ):
             return False
-        if self._stream is not None and self._stream.is_healthy:
-            return True
-        return self._feed.is_connected() and self._feed.has_credentials()
+        if self._stream is not None:
+            return bool(self._stream.is_healthy)
+        return True
 
 
 class AngelOneExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
@@ -170,10 +176,10 @@ class AngelOneExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
     ) -> None:
         self._feed = feed
         self._account_id = account_id
-        self._expected_client_code = (
+        self._explicit_expected_client_code = (
             expected_client_code.strip().upper()
             if expected_client_code and expected_client_code.strip()
-            else (feed.client_code or None)
+            else None
         )
 
     def verify_account_identity(self, expected_account_id: str, expected_environment: str) -> bool:
@@ -188,6 +194,7 @@ class AngelOneExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             return False
         if not self._feed.has_credentials():
             return False
+        expected_code = self._explicit_expected_client_code or (self._feed.client_code or None)
         try:
             resp = self._feed.get_profile()
             raw = resp.get_input_data()
@@ -199,7 +206,7 @@ class AngelOneExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             remote_code = str(data.get("clientcode") or "").strip().upper()
             if not remote_code:
                 return False
-            return self._expected_client_code is None or remote_code == self._expected_client_code
+            return expected_code is None or remote_code == expected_code
         except Exception:
             return False
 
@@ -232,8 +239,8 @@ class AngelOneOrderPositionEvidenceAdapter(OrderPositionEvidencePort):
                 return False
             ord_data = ord_raw.get("data") if isinstance(ord_raw, Mapping) else False
             pos_data = pos_raw.get("data") if isinstance(pos_raw, Mapping) else False
-            return (ord_data is None or isinstance(ord_data, list)) and (
-                pos_data is None or isinstance(pos_data, list)
+            return (ord_data is None or isinstance(ord_data, list | tuple)) and (
+                pos_data is None or isinstance(pos_data, list | tuple)
             )
         except Exception:
             return False

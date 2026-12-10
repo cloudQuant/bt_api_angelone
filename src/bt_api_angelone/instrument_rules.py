@@ -25,6 +25,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from bt_api_base.contracts.errors import MalformedPayloadError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
 from bt_api_angelone.normalization import scaled_raw_price_to_inr, to_decimal
@@ -56,14 +57,20 @@ _ACCEPTED_RAW_EXCHANGES: frozenset[str] = VALID_ANGELONE_EXCHANGES | frozenset(
 
 
 def _extract_scrip_rows(payload: Any) -> Sequence[Mapping[str, Any]]:
-    if isinstance(payload, str | bytes):
-        parsed = json.loads(payload.decode("utf-8") if isinstance(payload, bytes) else payload)
+    if isinstance(payload, str | bytes | bytearray | memoryview):
+        try:
+            raw_text = bytes(payload).decode("utf-8") if not isinstance(payload, str) else payload
+            parsed = json.loads(raw_text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MalformedPayloadError(
+                f"[ANGELONE] Malformed ScripMaster JSON payload: {exc}"
+            ) from exc
         return _extract_scrip_rows(parsed)
-    if isinstance(payload, list):
+    if isinstance(payload, list | tuple):
         return [r for r in payload if isinstance(r, Mapping)]
     if isinstance(payload, Mapping):
         data = payload.get("data")
-        if isinstance(data, list):
+        if isinstance(data, list | tuple):
             return [r for r in data if isinstance(r, Mapping)]
         if "token" in payload or "symboltoken" in payload:
             return [payload]
@@ -131,6 +138,8 @@ def project_angelone_instrument_rules(
             if not include_indices:
                 continue
             lot_dec = Decimal("1")
+        elif lot_raw != lot_raw.to_integral_value():
+            continue
         else:
             lot_dec = lot_raw
 
