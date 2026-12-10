@@ -100,6 +100,7 @@ __all__ = [
     "create_angelone_live_route_driver",
 ]
 
+_K = TypeVar("_K")
 _T = TypeVar("_T")
 _MAX_SNAPSHOT_CACHE = 512
 
@@ -240,7 +241,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Isolated local paper state
@@ -250,6 +251,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_margin_by_pos: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
@@ -323,8 +325,8 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
 
     @staticmethod
     def _cache_put_locked(
-        cache: OrderedDict[str, _T],
-        key: str,
+        cache: OrderedDict[_K, _T],
+        key: _K,
         value: _T,
     ) -> None:
         cache[key] = value
@@ -339,6 +341,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         return self._codec.to_native_symbol(symbol)
 
     def subscribe_symbols_batch(self, symbols: Sequence[str]) -> tuple[str, ...]:
+        self._ensure_open()
         added: list[str] = []
         with self._lock:
             for sym in symbols:
@@ -380,6 +383,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
     # Offline / Local Paper Deterministic Seeding Hooks
     # ------------------------------------------------------------------
     def seed_ticker(self, ticker: TickerSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(ticker.symbol)
         if (
             ticker.bid_price is not None
@@ -410,6 +414,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(book.symbol)
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
@@ -423,12 +428,18 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             self._cache_put_locked(self._books, canon, normalized)
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(symbol)
         resolve_angelone_candle_interval(timeframe)
         with self._lock:
-            self._bars[(canon, timeframe.strip().lower())] = tuple(bars)
+            self._cache_put_locked(
+                self._bars,
+                (canon, timeframe.strip().lower()),
+                tuple(bars),
+            )
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             for b in balances:
                 if b.currency.upper() == "INR":
@@ -439,8 +450,10 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                     }
 
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             self._paper_positions.clear()
+            self._paper_short_margin_by_pos.clear()
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
@@ -461,6 +474,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
 
     def load_scrip_master_specs(self, rows: Sequence[Mapping[str, Any]]) -> int:
         """Ingest `OpenAPIScripMaster` or `searchScrip` rows into spec & tradingsymbol caches."""
+        self._ensure_open()
         projected = project_angelone_instrument_rules(list(rows), market_type="STK")
         now_mono = time.monotonic()
         with self._lock:
@@ -479,6 +493,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         return self._direct_writer.current_session_generation()
 
     def bump_session_generation(self) -> int:
+        self._ensure_open()
         return self._direct_writer.bump_session_generation()
 
     def reserve_native_identity(
@@ -704,6 +719,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         canon = self.canonical_symbol(symbol)
         # Fail-fast on unsupported intervals (e.g. legacy non-existent `'1W'`) across all backends
         resolve_angelone_candle_interval(timeframe)
+        bar_key = (canon, timeframe.strip().lower())
 
         if self.is_remote_backend:
             self._require_remote_credentials("get_bars")
@@ -720,11 +736,13 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             )
             sliced = bars[-min(limit, 2000) :]
             with self._lock:
-                self._bars[(canon, timeframe.strip().lower())] = sliced
+                self._cache_put_locked(self._bars, bar_key, sliced)
             return sliced
 
         with self._lock:
-            seeded = self._bars.get((canon, timeframe.strip().lower()))
+            seeded = self._bars.get(bar_key)
+            if seeded is not None:
+                self._bars.move_to_end(bar_key)
         if seeded is not None:
             return seeded[-min(limit, 2000) :]
         return ()
@@ -987,7 +1005,22 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                 if not isinstance(row, Mapping):
                     continue
                 exch = str(row.get("exchange") or "NSE").strip().upper()
-                tok = str(row.get("symboltoken") or "3045").strip()
+                tok = str(row.get("symboltoken") or "").strip()
+                tsym = str(row.get("tradingsymbol") or row.get("script") or "").strip()
+
+                resolved_canon: str | None = None
+                if exch and tok.isdigit() and int(tok) > 0:
+                    with contextlib.suppress(ContractError):
+                        resolved_canon = self.canonical_symbol(f"{exch}:{tok}")
+                elif exch and tsym:
+                    resolved_canon = rev_map.get(f"{exch}:{tsym.upper()}")
+                # Never fabricate NSE:3045 for rows lacking both a valid symboltoken and known tsym
+                if resolved_canon is None:
+                    continue
+                if tsym:
+                    self._feed.register_trading_symbol(resolved_canon, tsym)
+                    rev_map[f"{resolved_canon.split(':', 1)[0]}:{tsym.upper()}"] = resolved_canon
+
                 oid = str(row.get("orderid") or "").strip()
                 uoid = str(row.get("uniqueorderid") or "").strip() or None
                 tag_str = str(row.get("ordertag") or "").strip() or None
@@ -1000,7 +1033,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                     route=self.descriptor.route_key,
                     account_id=account_id,
                     codec=self._codec,
-                    symbol_fallback=f"{exch}:{tok}" if tok.isdigit() else "NSE:3045",
+                    symbol_fallback=resolved_canon,
                     fallback_order_id=oid or uoid,
                     client_order_id=coid,
                     strategy_id=strat,
@@ -1060,6 +1093,9 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                     canon = self.canonical_symbol(f"{exch}:{tok_str}")
                 except ContractError:
                     continue
+                tsym = str(row.get("tradingsymbol") or "").strip()
+                if tsym:
+                    self._feed.register_trading_symbol(canon, tsym)
                 fid = str(row.get("fillid") or "").strip()
                 oid = str(row.get("orderid") or "").strip()
                 if not fid or not oid:
@@ -1099,7 +1135,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                     venue_extensions={
                         "exchange": "ANGELONE",
                         "angelone_exchange": exch,
-                        "tradingsymbol": str(row.get("tradingsymbol") or ""),
+                        "tradingsymbol": tsym,
                         "product_type": str(row.get("producttype") or "INTRADAY").upper(),
                     },
                 )
@@ -1235,6 +1271,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         return None
 
     def export_hot_state(self) -> dict[str, Any]:
+        self._ensure_open()
         with self._lock:
             return {
                 "route": self.descriptor.route_key,
@@ -1247,6 +1284,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             }
 
     def raw_target(self) -> object:
+        self._ensure_open()
         return self._feed
 
     def close(self) -> None:

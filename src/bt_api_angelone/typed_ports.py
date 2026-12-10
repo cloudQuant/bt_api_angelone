@@ -14,6 +14,7 @@ Implements all 6 neutral L0 provider ports from `bt_api_base.contracts.ports`:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -50,58 +51,88 @@ __all__ = [
 
 
 class AngelOneAccountSessionAdapter(AccountSessionPort):
-    """Account session port verified via `GET /rest/secure/angelbroking/user/v1/getProfile`."""
+    """Thread-safe account session port verified via `GET /user/v1/getProfile`."""
 
-    def __init__(self, feed: AngelOneRequestDataStock) -> None:
+    def __init__(
+        self,
+        feed: AngelOneRequestDataStock,
+        *,
+        auto_refresh_on_expiry: bool = True,
+    ) -> None:
         self._feed = feed
+        self._auto_refresh_on_expiry = bool(auto_refresh_on_expiry)
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            self._verified_ok = False
+            return self._generation
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def refresh_and_bump(self) -> bool:
         """Refresh JWT/feed/refresh tokens via `generateTokens` and bump `session_generation`."""
-        if self._feed.is_closed or not self._feed.has_refresh_token():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.refresh_tokens()
-            raw = resp.get_input_data()
-            ok = is_angelone_payload_success(raw)
-            if ok:
-                self._generation += 1
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_refresh_token():
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.refresh_tokens()
+                raw = resp.get_input_data()
+                ok = is_angelone_payload_success(raw)
+                if ok:
+                    self._generation += 1
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
+
+    def _check_profile_once(self) -> bool:
+        resp = self._feed.get_profile()
+        raw = resp.get_input_data()
+        return bool(
+            is_angelone_payload_success(raw)
+            and isinstance(raw.get("data") if isinstance(raw, Mapping) else None, Mapping)
+        )
 
     def verify_once(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.get_profile()
-            raw = resp.get_input_data()
-            ok = is_angelone_payload_success(raw) and isinstance(
-                raw.get("data") if isinstance(raw, Mapping) else None, Mapping
-            )
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed:
+                self._verified_ok = False
+                return False
+            if not self._feed.has_credentials() and not (
+                self._auto_refresh_on_expiry
+                and self._feed.has_refresh_token()
+                and self.refresh_and_bump()
+            ):
+                self._verified_ok = False
+                return False
+            try:
+                ok = self._check_profile_once()
+                if (
+                    not ok
+                    and self._auto_refresh_on_expiry
+                    and self._feed.has_refresh_token()
+                    and self.refresh_and_bump()
+                ):
+                    ok = self._check_profile_once()
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def is_ready(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            return False
-        return self._verified_ok
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                return False
+            return self._verified_ok
 
 
 class AngelOneMarketSessionAdapter(MarketSessionProviderPort):
@@ -226,8 +257,10 @@ def create_angelone_order_stream_port(
 
 def create_angelone_account_session_port(
     feed: AngelOneRequestDataStock,
+    *,
+    auto_refresh_on_expiry: bool = True,
 ) -> AngelOneAccountSessionAdapter:
-    return AngelOneAccountSessionAdapter(feed)
+    return AngelOneAccountSessionAdapter(feed, auto_refresh_on_expiry=auto_refresh_on_expiry)
 
 
 def create_angelone_market_session_port(
