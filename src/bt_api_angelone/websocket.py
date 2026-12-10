@@ -25,9 +25,9 @@ and verified against live wire packet traces & PR #72 of `angel-one/smartapi-pyt
    - Emits JSON frames `{"user-id": "...", "order-status": "AB00".."AB11", "orderData": {...}}`.
    - `AB00` is initial connection ACK; `AB01`..`AB11` emit strictly non-coalesceable
      (`coalesceable=False`) `OrderSnapshot` events.
-3. **TLS Hardening**:
+3. **TLS & Payload Hardening**:
    - Official `smartapi-python` used insecure `ssl.CERT_NONE`; we enforce `ssl.CERT_REQUIRED` +
-     `check_hostname=True` on all live `wss://` connections.
+     `check_hostname=True` on all live `wss://` connections and cap inbound frames at 4 MiB.
 """
 
 from __future__ import annotations
@@ -46,11 +46,15 @@ from typing import Any
 
 from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope
-from bt_api_base.contracts.errors import ContractError, WriteAdmissionDeniedError
+from bt_api_base.contracts.errors import (
+    ContractError,
+    MalformedPayloadError,
+    WriteAdmissionDeniedError,
+)
 from bt_api_base.contracts.models import OrderBookSnapshot, TickerSnapshot
 from bt_api_base.contracts.ports import MarketStreamPort
 
-from bt_api_angelone.auth import build_websocket_headers
+from bt_api_angelone.auth import build_websocket_headers, validate_no_control_chars
 from bt_api_angelone.containers import AngelOneOrderBookData, AngelOneTickerData
 from bt_api_angelone.direct_write_provider import project_angelone_order_snapshot
 from bt_api_angelone.environment import (
@@ -76,6 +80,14 @@ WS_ACTION_UNSUBSCRIBE = 0
 
 MAX_WS_SESSION_QUOTA = 1000
 MAX_WS_DEPTH20_QUOTA = 50
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB defensive anti-DoS frame cap
+
+_MODE_TO_CANONICAL_CHANNEL: dict[int, str] = {
+    WS_MODE_LTP: "ltp",
+    WS_MODE_QUOTE: "quote",
+    WS_MODE_SNAP_QUOTE: "snap_quote",
+    WS_MODE_DEPTH_20: "depth20",
+}
 
 _CHANNEL_TO_MODE: dict[str, int] = {
     "ltp": WS_MODE_LTP,
@@ -95,9 +107,8 @@ _CHANNEL_TO_MODE: dict[str, int] = {
 }
 
 __all__ = [
-    "AngelOneMarketStream",
-    "AngelOneOrderStream",
     "MAX_WS_DEPTH20_QUOTA",
+    "MAX_WS_FRAME_BYTES",
     "MAX_WS_SESSION_QUOTA",
     "WS_ACTION_SUBSCRIBE",
     "WS_ACTION_UNSUBSCRIBE",
@@ -105,6 +116,8 @@ __all__ = [
     "WS_MODE_LTP",
     "WS_MODE_QUOTE",
     "WS_MODE_SNAP_QUOTE",
+    "AngelOneMarketStream",
+    "AngelOneOrderStream",
     "build_ws2_binary_packet",
     "build_ws2_subscription_frame",
     "decode_ws2_binary_packet",
@@ -118,6 +131,32 @@ def _validate_wss_url(url: str, *, allow_untrusted_host: bool = False) -> str:
         label="wss_url",
         allow_untrusted_host=allow_untrusted_host,
     )
+
+
+def _validate_session_generation(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ContractError(
+            f"[ANGELONE] session_generation must be a positive integer, got {value!r}"
+        )
+    return value
+
+
+def _enforce_ws_frame_size(raw: str | bytes | bytearray | memoryview) -> None:
+    if isinstance(raw, str):
+        if len(raw) > MAX_WS_FRAME_BYTES or (
+            len(raw) * 4 > MAX_WS_FRAME_BYTES and len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES
+        ):
+            raise MalformedPayloadError(
+                f"[ANGELONE] WebSocket text frame exceeds {MAX_WS_FRAME_BYTES} byte limit"
+            )
+    elif len(raw) > MAX_WS_FRAME_BYTES:
+        raise MalformedPayloadError(
+            f"[ANGELONE] WebSocket binary frame exceeds {MAX_WS_FRAME_BYTES} byte limit"
+        )
+
+
+def _canonical_ws2_topic(mode: int, exch: str, tok: str) -> str:
+    return f"{_MODE_TO_CANONICAL_CHANNEL[mode]}:{exch}:{tok}"
 
 
 def _build_tls_ssl_options() -> dict[str, Any]:
@@ -226,6 +265,7 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
     Returns `None` for 1–2 byte binary heartbeat/control frames (e.g. `b'\\x00'`).
     Raises `ContractError` on truncated/corrupt market packets.
     """
+    _enforce_ws_frame_size(binary_data)
     buf = bytes(binary_data)
     n = len(buf)
     if n == 0 or n <= 2:
@@ -466,6 +506,7 @@ class AngelOneMarketStream(MarketStreamPort):
         account_id: str = "angelone-public",
         wss_url: str | None = None,
         credential_binding: CredentialBinding | None = None,
+        session_generation: int = 1,
         heartbeat_interval_sec: float = 20.0,
         max_buffer_size: int = 4096,
         connect_network: bool = False,
@@ -479,6 +520,7 @@ class AngelOneMarketStream(MarketStreamPort):
             allow_untrusted_host=allow_untrusted_host,
         )
         self._binding = credential_binding
+        self._session_generation = _validate_session_generation(session_generation)
         self._heartbeat_interval_sec = max(5.0, float(heartbeat_interval_sec))
         self._max_buffer_size = max(16, int(max_buffer_size))
         self._connect_network = connect_network
@@ -488,6 +530,7 @@ class AngelOneMarketStream(MarketStreamPort):
         self._started = False
         self._recovery_required = False
         self._seq = 0
+        self._frame_counter = 0
         self._last_polled_seq = 0
         self._corr_seq = 0
         self._last_pong_mono = time.monotonic()
@@ -504,6 +547,16 @@ class AngelOneMarketStream(MarketStreamPort):
     def stream_epoch(self) -> str:
         with self._lock:
             return self._epoch
+
+    @property
+    def session_generation(self) -> int:
+        with self._lock:
+            return self._session_generation
+
+    def set_session_generation(self, generation: int) -> None:
+        validated = _validate_session_generation(generation)
+        with self._lock:
+            self._session_generation = validated
 
     @property
     def is_healthy(self) -> bool:
@@ -530,6 +583,11 @@ class AngelOneMarketStream(MarketStreamPort):
         with self._lock:
             return len(self._subscribed_keys)
 
+    @property
+    def active_topics(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._topics))
+
     def mark_reconciled(self) -> None:
         with self._lock:
             self._recovery_required = False
@@ -540,6 +598,7 @@ class AngelOneMarketStream(MarketStreamPort):
             if not self._started:
                 self._epoch = f"ao-ws2-{uuid.uuid4().hex[:12]}"
                 self._seq = 0
+                self._frame_counter = 0
                 self._last_polled_seq = 0
                 self._recovery_required = False
                 self._last_error = None
@@ -575,6 +634,12 @@ class AngelOneMarketStream(MarketStreamPort):
     def _next_corr_id_locked(self) -> str:
         self._corr_seq += 1
         return f"ao{self._corr_seq:08d}"
+
+    def _sync_canonical_topics_locked(self) -> None:
+        self._topics = {
+            _canonical_ws2_topic(mode, WS_TYPE_TO_EXCHANGE[ws_exch], tok)
+            for (mode, ws_exch, tok) in self._subscribed_keys
+        }
 
     def _emit_wire(self, message: str) -> None:
         with self._lock:
@@ -625,7 +690,7 @@ class AngelOneMarketStream(MarketStreamPort):
             corr_id = self._next_corr_id_locked()
             frames = build_ws2_subscription_frame(cleaned, subscribe=True, correlation_id=corr_id)
             self._subscribed_keys.update(new_keys)
-            self._topics.update(cleaned)
+            self._sync_canonical_topics_locked()
 
         for frame in frames:
             self._emit_wire(frame)
@@ -637,8 +702,8 @@ class AngelOneMarketStream(MarketStreamPort):
             for raw in topics:
                 mode, _exch, tok, ws_exch = parse_ws2_topic(raw)
                 self._subscribed_keys.discard((mode, ws_exch, tok))
-                self._topics.discard(raw.strip())
                 cleaned.append(raw.strip())
+            self._sync_canonical_topics_locked()
             if not cleaned:
                 return ()
             corr_id = self._next_corr_id_locked()
@@ -664,7 +729,7 @@ class AngelOneMarketStream(MarketStreamPort):
             route=self.route,
             account_id=self.account_id,
             strategy_scope=None,
-            session_generation=1,
+            session_generation=self._session_generation,
             stream_epoch=self._epoch,
             sequence=self._seq,
             dedup_key=dedup_key,
@@ -679,6 +744,7 @@ class AngelOneMarketStream(MarketStreamPort):
         self, raw: str | bytes | bytearray | memoryview
     ) -> tuple[StreamEventEnvelope, ...]:
         """Decode binary tick/depth frame, text `'pong'`, or JSON error frame (`E1001`/`E1002`)."""
+        _enforce_ws_frame_size(raw)
         if isinstance(raw, str):
             text = raw.strip()
             if not text:
@@ -688,7 +754,12 @@ class AngelOneMarketStream(MarketStreamPort):
                     self._last_pong_mono = time.monotonic()
                 return ()
             if text.startswith("{"):
-                err_obj = json.loads(text)
+                try:
+                    err_obj = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise MalformedPayloadError(
+                        f"[ANGELONE] Malformed JSON control frame on WebSocket 2.0: {exc}"
+                    ) from exc
                 if isinstance(err_obj, Mapping) and (
                     err_obj.get("errorCode") or err_obj.get("errorMessage")
                 ):
@@ -713,6 +784,12 @@ class AngelOneMarketStream(MarketStreamPort):
         obs_utc = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC) if ts_ms > 0 else datetime.now(UTC)
         mode = int(decoded["subscription_mode"])
         seq_num = int(decoded.get("sequence_number") or 0)
+        with self._lock:
+            if seq_num > 0:
+                seq_token = str(seq_num)
+            else:
+                self._frame_counter += 1
+                seq_token = f"f{self._frame_counter}"
         emitted: list[StreamEventEnvelope] = []
 
         if mode in {WS_MODE_LTP, WS_MODE_QUOTE, WS_MODE_SNAP_QUOTE}:
@@ -735,7 +812,7 @@ class AngelOneMarketStream(MarketStreamPort):
                 emitted.append(
                     self._append_envelope_locked(
                         tk_snap,
-                        dedup_key=f"{self.route}:ws2_tk:{canon}:{mode}:{seq_num}:{ts_ms}",
+                        dedup_key=f"{self.route}:ws2_tk:{canon}:{mode}:{seq_token}:{ts_ms}",
                         coalesceable=True,
                         occurred_at_utc=obs_utc,
                     )
@@ -760,7 +837,7 @@ class AngelOneMarketStream(MarketStreamPort):
                     emitted.append(
                         self._append_envelope_locked(
                             ob_snap,
-                            dedup_key=f"{self.route}:ws2_ob:{canon}:{mode}:{seq_num}:{ts_ms}",
+                            dedup_key=f"{self.route}:ws2_ob:{canon}:{mode}:{seq_token}:{ts_ms}",
                             coalesceable=True,
                             occurred_at_utc=obs_utc,
                         )
@@ -875,7 +952,7 @@ class AngelOneOrderStream(MarketStreamPort):
             allow_untrusted_host=allow_untrusted_host,
         )
         self._binding = credential_binding
-        self._session_generation = session_generation
+        self._session_generation = _validate_session_generation(session_generation)
         self._max_buffer_size = max(16, int(max_buffer_size))
         self._connect_network = connect_network
         self._on_send = on_send
@@ -903,14 +980,43 @@ class AngelOneOrderStream(MarketStreamPort):
             return self._epoch
 
     @property
+    def session_generation(self) -> int:
+        with self._lock:
+            return self._session_generation
+
+    def set_session_generation(self, generation: int) -> None:
+        validated = _validate_session_generation(generation)
+        with self._lock:
+            self._session_generation = validated
+
+    @property
     def is_healthy(self) -> bool:
         with self._lock:
             return bool(self._started and not self._recovery_required)
 
     @property
+    def recovery_required(self) -> bool:
+        with self._lock:
+            return self._recovery_required
+
+    @property
     def connected_ack(self) -> bool:
         with self._lock:
             return self._connected_ack
+
+    def mark_reconciled(self) -> None:
+        with self._lock:
+            self._recovery_required = False
+            self._last_polled_seq = self._seq
+
+    def register_trading_symbol(self, canonical_symbol: str, trading_symbol: str) -> None:
+        exch, tok = parse_angelone_symbol(canonical_symbol)
+        clean_tsym = validate_no_control_chars(
+            str(trading_symbol or "").strip(), field_name="tradingsymbol"
+        )
+        if clean_tsym:
+            with self._lock:
+                self._reverse_tsym[f"{exch}:{clean_tsym}".upper()] = f"{exch}:{tok}"
 
     def start(self) -> None:
         with self._lock:
@@ -971,6 +1077,22 @@ class AngelOneOrderStream(MarketStreamPort):
                 accepted.append(norm)
         return tuple(accepted)
 
+    def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
+        allowed = {"orders", "order", "order_updates"}
+        removed: list[str] = []
+        with self._lock:
+            for raw in topics:
+                norm = str(raw or "").strip().lower()
+                if not norm:
+                    continue
+                if norm not in allowed:
+                    raise ContractError(
+                        f"[ANGELONE] AngelOneOrderStream supports {sorted(allowed)}, got {raw!r}"
+                    )
+                self._topics.discard(norm)
+                removed.append(norm)
+        return tuple(removed)
+
     def send_ping(self) -> str:
         if self._on_send is not None:
             self._on_send("ping")
@@ -981,14 +1103,49 @@ class AngelOneOrderStream(MarketStreamPort):
                 conn.send("ping")
         return "ping"
 
+    def _resolve_order_symbol(
+        self, ord_data: Mapping[str, Any]
+    ) -> tuple[str | None, dict[str, str]]:
+        with self._lock:
+            rev_snap = dict(self._reverse_tsym)
+        exch = str(ord_data.get("exchange") or "NSE").strip().upper()
+        tok = str(ord_data.get("symboltoken") or "").strip()
+        if exch and tok.isdigit() and int(tok) > 0:
+            try:
+                return self._codec.to_canonical_symbol(f"{exch}:{tok}"), rev_snap
+            except ContractError:
+                return None, rev_snap
+        tsym = str(ord_data.get("tradingsymbol") or ord_data.get("script") or "").strip().upper()
+        if exch and tsym:
+            mapped = rev_snap.get(f"{exch}:{tsym}")
+            if mapped:
+                return mapped, rev_snap
+            with contextlib.suppress(ContractError):
+                return self._codec.to_canonical_symbol(f"{exch}:{tsym}"), rev_snap
+        return None, rev_snap
+
     def handle_raw_frame(self, raw: str | bytes) -> StreamEventEnvelope | None:
         """Parse an official `wss://tns.angelone.in/smart-order-update` JSON frame."""
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        _enforce_ws_frame_size(raw)
+        if isinstance(raw, bytes):
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise MalformedPayloadError(
+                    f"[ANGELONE] Invalid UTF-8 bytes in Order Status WS frame: {exc}"
+                ) from exc
+        else:
+            text = str(raw)
         cleaned = text.strip()
         if not cleaned or cleaned.lower() == "pong":
             return None
 
-        frame = json.loads(cleaned)
+        try:
+            frame = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise MalformedPayloadError(
+                f"[ANGELONE] Malformed JSON in Order Status WS frame: {exc}"
+            ) from exc
         if not isinstance(frame, Mapping):
             return None
 
@@ -1012,18 +1169,21 @@ class AngelOneOrderStream(MarketStreamPort):
         if not oid:
             return None
 
-        exch = str(ord_data.get("exchange") or "NSE").strip().upper()
-        tok = str(ord_data.get("symboltoken") or "").strip()
-        fb_sym = f"{exch}:{tok}" if (exch and tok.isdigit() and int(tok) > 0) else "NSE:3045"
+        resolved_sym, rev_snap = self._resolve_order_symbol(ord_data)
+        if resolved_sym is None:
+            # Never fabricate NSE:3045 on unresolvable instruments; trigger authoritative cut
+            with self._lock:
+                self._recovery_required = True
+            return None
 
         snap = project_angelone_order_snapshot(
             frame,
             route=self.route,
             account_id=self.account_id,
             codec=self._codec,
-            symbol_fallback=fb_sym,
+            symbol_fallback=resolved_sym,
             fallback_order_id=oid,
-            symbol_by_trading_symbol=self._reverse_tsym,
+            symbol_by_trading_symbol=rev_snap,
         )
         dedup = (
             f"{self.route}:ordws:{snap.order_id}:{ord_code}:{snap.status.value}:"
@@ -1051,15 +1211,23 @@ class AngelOneOrderStream(MarketStreamPort):
             return env
 
     def poll_events(self, *, after_sequence: int = 0, limit: int = 256) -> EventPage:
-        bounded = max(1, int(limit))
+        if (
+            isinstance(after_sequence, bool)
+            or not isinstance(after_sequence, int)
+            or after_sequence < 0
+        ):
+            raise ContractError(f"[ANGELONE] after_sequence must be >= 0, got {after_sequence!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ContractError(f"[ANGELONE] limit must be >= 1, got {limit!r}")
+
         with self._lock:
             if self._events and after_sequence < (self._events[0].sequence - 1):
                 self._recovery_required = True
             candidates = [ev for ev in self._events if ev.sequence > after_sequence]
-            page = tuple(candidates[:bounded])
+            page = tuple(candidates[:limit])
             if page:
                 self._last_polled_seq = max(self._last_polled_seq, page[-1].sequence)
-            has_more = len(candidates) > bounded
+            has_more = len(candidates) > limit
             next_seq = page[-1].sequence if page else after_sequence
             return EventPage(
                 stream_epoch=self._epoch,
