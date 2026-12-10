@@ -203,3 +203,15 @@ class AngelOneAccountData(AccountData):
         if not self.has_been_init_data:
             self.init_data()
         return self.total_wallet_balance
+
+    def get_balances(self) -> list[Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "balances", None)
+        return list(val) if isinstance(val, list | tuple) else []
+
+    def get_positions(self) -> list[Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "positions", None)
+        return list(val) if isinstance(val, list | tuple) else []

@@ -71,7 +71,7 @@ def extract_angelone_quote_row(
         data = raw.get("data")
         if isinstance(data, Mapping):
             fetched = data.get("fetched")
-            if isinstance(fetched, list):
+            if isinstance(fetched, list | tuple):
                 rows = [r for r in fetched if isinstance(r, Mapping)]
                 if want_tok:
                     for r in rows:
@@ -84,7 +84,7 @@ def extract_angelone_quote_row(
                     return {}, False
                 return (rows[0], False) if rows else ({}, False)
             return (data, False) if _matches_row(data) else ({}, False)
-        if isinstance(data, list):
+        if isinstance(data, list | tuple):
             rows = [r for r in data if isinstance(r, Mapping)]
             if want_tok:
                 for r in rows:
@@ -97,7 +97,7 @@ def extract_angelone_quote_row(
                 return {}, False
             return (rows[0], False) if rows else ({}, False)
         return (raw, False) if _matches_row(raw) else ({}, False)
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
         if not rows:
             return {}, False
@@ -236,8 +236,8 @@ class AngelOneTickerData(TickerData):
                 best_s = min(sells, key=lambda s: to_decimal(s.get("price"), "0"))
                 self.ask_price = _px(best_s.get("price"))
                 self.ask_volume = opt_decimal_float(best_s.get("quantity"))
-        elif isinstance(row.get("best_5_buy_data"), list) or isinstance(
-            row.get("best_5_sell_data"), list
+        elif isinstance(row.get("best_5_buy_data"), list | tuple) or isinstance(
+            row.get("best_5_sell_data"), list | tuple
         ):
             ws_buys = [
                 b

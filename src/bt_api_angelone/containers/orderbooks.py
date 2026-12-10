@@ -175,8 +175,67 @@ class AngelOneOrderBookData(OrderBookData):
         self.ask_price_list = [float(px) for px, _qty, _cnt in asks]
         self.ask_volume_list = [float(qty) for _px, qty, _cnt in asks]
         self.ask_trade_nums = [cnt for _px, _qty, cnt in asks]
+        self.all_data = {
+            "exchange_name": self.exchange_name,
+            "symbol_name": self.symbol_name,
+            "asset_type": self.asset_type,
+            "order_book_symbol_name": self.order_book_symbol_name,
+            "local_update_time": self.local_update_time,
+            "server_time": self.server_time,
+            "sequence": self.sequence,
+            "bid_price_list": list(self.bid_price_list),
+            "ask_price_list": list(self.ask_price_list),
+            "bid_volume_list": list(self.bid_volume_list),
+            "ask_volume_list": list(self.ask_volume_list),
+            "bid_trade_nums": list(self.bid_trade_nums),
+            "ask_trade_nums": list(self.ask_trade_nums),
+        }
         self.has_been_init_data = True
         return self
+
+    def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        base = dict(self.all_data or {})
+        return {
+            key: list(val) if isinstance(val, list | tuple) else val for key, val in base.items()
+        }
+
+    def get_bid_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "bid_price_list", None)
+        return [float(x) for x in val] if isinstance(val, list | tuple) else None
+
+    def get_ask_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "ask_price_list", None)
+        return [float(x) for x in val] if isinstance(val, list | tuple) else None
+
+    def get_bid_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "bid_volume_list", None)
+        return [float(x) for x in val] if isinstance(val, list | tuple) else None
+
+    def get_ask_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "ask_volume_list", None)
+        return [float(x) for x in val] if isinstance(val, list | tuple) else None
+
+    def get_bid_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "bid_trade_nums", None)
+        return [int(x) for x in val] if isinstance(val, list | tuple) else None
+
+    def get_ask_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        val = getattr(self, "ask_trade_nums", None)
+        return [int(x) for x in val] if isinstance(val, list | tuple) else None
 
     def extract_decimal_levels(
         self,

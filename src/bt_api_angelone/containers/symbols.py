@@ -22,11 +22,11 @@ __all__ = [
 
 
 def _extract_scrip_row(raw: Any, *, target_token: str | None = None) -> Mapping[str, Any]:
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         data_val = raw.get("data")
-        if isinstance(data_val, list):
+        if isinstance(data_val, list | tuple):
             rows = [r for r in data_val if isinstance(r, Mapping)]
         elif isinstance(data_val, Mapping):
             return dict(data_val)

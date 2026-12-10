@@ -35,7 +35,7 @@ def extract_angelone_candle_rows(raw: Any) -> tuple[Sequence[Any], ...]:
     """Extract raw `[ts, o, h, l, c, v]` rows from `getCandleData` response or single row."""
     if isinstance(raw, Mapping):
         data = raw.get("data")
-        if isinstance(data, list):
+        if isinstance(data, list | tuple):
             return tuple(r for r in data if isinstance(r, list | tuple) and len(r) >= 6)
         return ()
     if isinstance(raw, list | tuple):

@@ -111,7 +111,7 @@ def extract_angelone_order_row(
     target_order_id: str | None = None,
 ) -> tuple[Mapping[str, Any], str | None]:
     """Extract `(order_row, ws_order_status_code)` from REST or Order Status WS payload."""
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
         ws_code: str | None = None
     elif isinstance(raw, Mapping):
@@ -119,7 +119,7 @@ def extract_angelone_order_row(
             ws_code = str(raw.get("order-status") or "").strip().upper() or None
             return dict(raw["orderData"]), ws_code
         data_val = raw.get("data")
-        if isinstance(data_val, list):
+        if isinstance(data_val, list | tuple):
             rows = [r for r in data_val if isinstance(r, Mapping)]
             ws_code = None
         elif isinstance(data_val, Mapping):

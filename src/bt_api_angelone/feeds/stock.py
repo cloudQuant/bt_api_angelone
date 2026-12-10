@@ -142,9 +142,13 @@ def _extract_data_rows(raw: Any) -> list[Mapping[str, Any]]:
     if not isinstance(raw, Mapping):
         return []
     data = raw.get("data")
-    if not isinstance(data, list):
+    if not isinstance(data, list | tuple):
         return []
     return [row for row in data if isinstance(row, Mapping)]
+
+
+def _freeze_items(items: Sequence[Any]) -> list[Any]:
+    return [item.init_data().freeze() for item in items]
 
 
 class AngelOneRequestDataStock(AngelOneRequestData):
@@ -258,7 +262,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, **ext_map},
             normalize_func=lambda raw, extra: (
-                [AngelOneTickerData(raw, extra.get("symbol_name", canon), self.asset_type, True)],
+                _freeze_items(
+                    [
+                        AngelOneTickerData(
+                            raw, extra.get("symbol_name", canon), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -277,7 +287,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, **ext_map},
             normalize_func=lambda raw, extra: (
-                [AngelOneTickerData(raw, extra.get("symbol_name", canon), self.asset_type, True)],
+                _freeze_items(
+                    [
+                        AngelOneTickerData(
+                            raw, extra.get("symbol_name", canon), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -296,11 +312,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, **ext_map},
             normalize_func=lambda raw, extra: (
-                [
-                    AngelOneOrderBookData(
-                        raw, extra.get("symbol_name", canon), self.asset_type, True
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneOrderBookData(
+                            raw, extra.get("symbol_name", canon), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -319,11 +337,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, **ext_map},
             normalize_func=lambda raw, extra: (
-                [
-                    AngelOneOrderBookData(
-                        raw, extra.get("symbol_name", canon), self.asset_type, True
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneOrderBookData(
+                            raw, extra.get("symbol_name", canon), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -349,7 +369,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon},
             normalize_func=lambda raw, extra: (
-                [AngelOneTickerData(raw, extra.get("symbol_name", canon), self.asset_type, True)],
+                _freeze_items(
+                    [
+                        AngelOneTickerData(
+                            raw, extra.get("symbol_name", canon), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -453,10 +479,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, "period": interval},
             normalize_func=lambda raw, extra: (
-                [
-                    AngelOneBarData(row, extra.get("symbol_name", canon), self.asset_type, True)
-                    for row in extract_angelone_candle_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOneBarData(row, extra.get("symbol_name", canon), self.asset_type, True)
+                        for row in extract_angelone_candle_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -500,10 +528,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": canon, "period": str(period)},
             normalize_func=lambda raw, extra: (
-                [
-                    AngelOneBarData(row, extra.get("symbol_name", canon), self.asset_type, True)
-                    for row in extract_angelone_candle_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOneBarData(row, extra.get("symbol_name", canon), self.asset_type, True)
+                        for row in extract_angelone_candle_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -684,7 +714,9 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             client_order_id=client_order_id or clean_tag or None,
             extra_data={"symbol_name": canon},
             normalize_func=lambda raw, extra: (
-                [AngelOneOrderData(raw, extra.get("symbol_name", canon), self.asset_type, True)],
+                _freeze_items(
+                    [AngelOneOrderData(raw, extra.get("symbol_name", canon), self.asset_type, True)]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -873,7 +905,9 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="write",
             extra_data={"symbol_name": canon},
             normalize_func=lambda raw, extra: (
-                [AngelOneOrderData(raw, extra.get("symbol_name", canon), self.asset_type, True)],
+                _freeze_items(
+                    [AngelOneOrderData(raw, extra.get("symbol_name", canon), self.asset_type, True)]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -901,7 +935,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="write",
             extra_data={"symbol_name": sym_str},
             normalize_func=lambda raw, extra: (
-                [AngelOneOrderData(raw, extra.get("symbol_name", sym_str), self.asset_type, True)],
+                _freeze_items(
+                    [
+                        AngelOneOrderData(
+                            raw, extra.get("symbol_name", sym_str), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -912,10 +952,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_order_book",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneOrderData(row, "", self.asset_type, True)
-                    for row in _extract_data_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOneOrderData(row, "", self.asset_type, True)
+                        for row in _extract_data_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -937,7 +979,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             operation_kind="read",
             extra_data={"symbol_name": symbol},
             normalize_func=lambda raw, extra: (
-                [AngelOneOrderData(raw, extra.get("symbol_name", symbol), self.asset_type, True)],
+                _freeze_items(
+                    [
+                        AngelOneOrderData(
+                            raw, extra.get("symbol_name", symbol), self.asset_type, True
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -956,10 +1004,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_trade_book",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneTradeData(row, "", self.asset_type, True)
-                    for row in _extract_data_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOneTradeData(row, "", self.asset_type, True)
+                        for row in _extract_data_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -985,11 +1035,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_rms",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneBalanceData(
-                        raw, "INR", self.asset_type, True, account_id=self.client_code or None
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneBalanceData(
+                            raw, "INR", self.asset_type, True, account_id=self.client_code or None
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1006,11 +1058,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_rms",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneBalanceData(
-                        raw, "INR", self.asset_type, True, account_id=self.client_code or None
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneBalanceData(
+                            raw, "INR", self.asset_type, True, account_id=self.client_code or None
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1023,11 +1077,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_rms",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneAccountData(
-                        raw, "INR", self.asset_type, True, account_id=self.client_code or None
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneAccountData(
+                            raw, "INR", self.asset_type, True, account_id=self.client_code or None
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1040,11 +1096,13 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_rms",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOneAccountData(
-                        raw, "INR", self.asset_type, True, account_id=self.client_code or None
-                    )
-                ],
+                _freeze_items(
+                    [
+                        AngelOneAccountData(
+                            raw, "INR", self.asset_type, True, account_id=self.client_code or None
+                        )
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1055,10 +1113,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_position",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOnePositionData(row, "", self.asset_type, True)
-                    for row in _extract_data_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOnePositionData(row, "", self.asset_type, True)
+                        for row in _extract_data_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1077,10 +1137,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_position",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOnePositionData(row, "", self.asset_type, True)
-                    for row in _extract_data_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOnePositionData(row, "", self.asset_type, True)
+                        for row in _extract_data_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1091,10 +1153,12 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "get_holding",
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [
-                    AngelOnePositionData(row, "", self.asset_type, True)
-                    for row in _extract_data_rows(raw)
-                ],
+                _freeze_items(
+                    [
+                        AngelOnePositionData(row, "", self.asset_type, True)
+                        for row in _extract_data_rows(raw)
+                    ]
+                ),
                 is_angelone_payload_success(raw),
             ),
         )
@@ -1124,7 +1188,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             body={"exchange": exch, "searchscrip": query},
             operation_kind="read",
             normalize_func=lambda raw, _extra: (
-                [AngelOneSymbolData(row, True) for row in _extract_data_rows(raw)],
+                _freeze_items([AngelOneSymbolData(row, True) for row in _extract_data_rows(raw)]),
                 is_angelone_payload_success(raw),
             ),
         )

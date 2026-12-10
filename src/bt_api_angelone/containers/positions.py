@@ -47,15 +47,15 @@ def extract_angelone_position_row(
     target_token: str | None = None,
 ) -> Mapping[str, Any]:
     rows: list[Mapping[str, Any]] = []
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         data_val = raw.get("data")
-        if isinstance(data_val, list):
+        if isinstance(data_val, list | tuple):
             rows = [r for r in data_val if isinstance(r, Mapping)]
         elif isinstance(data_val, Mapping):
             holdings = data_val.get("holdings")
-            if isinstance(holdings, list):
+            if isinstance(holdings, list | tuple):
                 rows = [r for r in holdings if isinstance(r, Mapping)]
             else:
                 return dict(data_val)
