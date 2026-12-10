@@ -168,10 +168,11 @@ class AngelOneSymbolCodec(SymbolCodecPort):
         *,
         catalog: Sequence[InstrumentSpec] | None = None,
     ) -> InstrumentId:
-        raw = str(symbol or "").strip()
+        raw_input = "" if symbol is None else str(symbol)
+        validate_no_control_chars(raw_input, field_name="symbol")
+        raw = raw_input.strip()
         if not raw:
             raise AmbiguousInstrumentError(self.venue, str(symbol), candidates=0)
-        validate_no_control_chars(raw, field_name="symbol")
 
         # Fast path: `<EXCHANGE>:<NUMERIC_TOKEN>` (with leading-zero normalization)
         try:

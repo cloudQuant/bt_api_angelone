@@ -49,10 +49,15 @@ __all__ = [
 
 _SECRET_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?i)(authorization|jwttoken|jwt_token|auth_token|access_token|refreshtoken|"
+        r"(?i)([?&;#])(auth_token|jwt_token|jwttoken|access_token|refresh_token|refreshtoken|"
+        r"feed_token|feedtoken|api_key|apikey|api_secret|password|mpin|pin|passphrase|totp|"
+        r"pan|boid)=([^&#\s\"',}]+)"
+    ),
+    re.compile(
+        r"(?i)\b(authorization|jwttoken|jwt_token|auth_token|access_token|refreshtoken|"
         r"refresh_token|feedtoken|feed_token|x-privatekey|x-api-key|x-feed-token|"
         r"api_key|apikey|api_secret|password|mpin|pin|passphrase|totp|pan|boid)"
-        r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&]+)"
+        r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&#]+)"
     ),
     re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
 )
@@ -192,8 +197,9 @@ AUTH_ANGELONE_ERROR_CODES: frozenset[str] = frozenset(
 def redact_angelone_sensitive_data(text: str, binding: CredentialBinding | None = None) -> str:
     """Scrub SmartAPI JWTs, refresh/feed tokens, API keys, MPINs, TOTPs, and PAN/BOID from text."""
     scrubbed = redact_sensitive_text(str(text), binding)
-    scrubbed = _SECRET_FIELD_PATTERNS[0].sub(r"\1\2***REDACTED***", scrubbed)
-    scrubbed = _SECRET_FIELD_PATTERNS[1].sub("***REDACTED***", scrubbed)
+    scrubbed = _SECRET_FIELD_PATTERNS[0].sub(r"\1\2=***REDACTED***", scrubbed)
+    scrubbed = _SECRET_FIELD_PATTERNS[1].sub(r"\1\2***REDACTED***", scrubbed)
+    scrubbed = _SECRET_FIELD_PATTERNS[2].sub("***REDACTED***", scrubbed)
     return scrubbed
 
 

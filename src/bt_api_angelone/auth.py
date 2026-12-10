@@ -78,6 +78,7 @@ __all__ = [
     "build_refresh_token_payload",
     "build_smartapi_headers",
     "build_websocket_headers",
+    "clean_no_control_chars",
     "extract_angelone_credentials",
     "extract_tokens_from_redirect",
     "has_refreshable_angelone_session",
@@ -92,17 +93,24 @@ __all__ = [
 
 
 def validate_no_control_chars(value: str, *, field_name: str) -> str:
-    """Reject CR/LF/NUL/control characters to prevent HTTP header or URL injection."""
+    """Reject CR/LF/TAB/NUL/control characters to prevent HTTP header or URL injection."""
     if _CONTROL_CHAR_RE.search(value):
         raise ContractError(f"[ANGELONE] {field_name} contains illegal control characters")
     return value
 
 
+def clean_no_control_chars(value: object, *, field_name: str) -> str:
+    """Validate raw input for ASCII control chars BEFORE trimming outer ASCII spaces."""
+    raw = "" if value is None else str(value)
+    validate_no_control_chars(raw, field_name=field_name)
+    return raw.strip(" ")
+
+
 def normalize_bearer_token(raw_token: str) -> str:
     """Strip any redundant `'Bearer '` prefix so headers never emit `'Bearer Bearer ...'`."""
-    cleaned = validate_no_control_chars(str(raw_token or "").strip(), field_name="jwt_token")
+    cleaned = clean_no_control_chars(raw_token, field_name="jwt_token")
     while cleaned.lower().startswith("bearer "):
-        cleaned = cleaned[7:].strip()
+        cleaned = cleaned[7:].strip(" ")
     if not cleaned:
         raise ContractError("[ANGELONE] jwt_token must not be empty")
     return cleaned
@@ -124,12 +132,12 @@ class AngelOneClientDeviceMeta:
     mac_address: str = "00:00:00:00:00:00"
 
     def __post_init__(self) -> None:
-        norm_ut = self.user_type.strip().upper()
+        norm_ut = clean_no_control_chars(self.user_type, field_name="user_type").upper()
         if norm_ut not in _VALID_USER_TYPES:
             raise ContractError(
                 f"[ANGELONE] X-UserType must be 'USER' (AB1005), got {self.user_type!r}"
             )
-        norm_src = self.source_id.strip().upper()
+        norm_src = clean_no_control_chars(self.source_id, field_name="source_id").upper()
         if norm_src not in _VALID_SOURCE_IDS:
             allowed_srcs = sorted(_VALID_SOURCE_IDS)
             raise ContractError(
@@ -138,10 +146,9 @@ class AngelOneClientDeviceMeta:
         object.__setattr__(self, "user_type", norm_ut)
         object.__setattr__(self, "source_id", norm_src)
         for attr in ("client_local_ip", "client_public_ip", "mac_address"):
-            val = str(getattr(self, attr) or "").strip()
+            val = clean_no_control_chars(getattr(self, attr), field_name=attr)
             if not val:
                 raise ContractError(f"[ANGELONE] Header metadata {attr!r} must be non-empty")
-            validate_no_control_chars(val, field_name=attr)
             object.__setattr__(self, attr, val)
 
 
@@ -164,29 +171,33 @@ def extract_angelone_credentials(kwargs: dict[str, Any]) -> CredentialBinding:
 def _get_jwt_token(binding: CredentialBinding | None) -> str:
     if binding is None:
         return ""
-    return str(binding.extra_secrets.get("jwt_token") or "").strip()
+    raw = binding.extra_secrets.get("jwt_token")
+    return "" if raw is None else str(raw)
 
 
 def _get_refresh_token(binding: CredentialBinding | None) -> str:
     if binding is None:
         return ""
-    return str(binding.extra_secrets.get("refresh_token") or "").strip()
+    raw = binding.extra_secrets.get("refresh_token")
+    return "" if raw is None else str(raw)
 
 
 def _get_feed_token(binding: CredentialBinding | None) -> str:
     if binding is None:
         return ""
-    return str(binding.extra_secrets.get("feed_token") or "").strip()
+    raw = binding.extra_secrets.get("feed_token")
+    return "" if raw is None else str(raw)
 
 
 def has_usable_angelone_session(binding: CredentialBinding | None) -> bool:
     """Return True if `binding` holds both `api_key` (`X-PrivateKey`) and `jwt_token`."""
-    if binding is None or not binding.api_key or not binding.api_key.strip():
-        return False
-    raw_jwt = _get_jwt_token(binding)
-    if not raw_jwt:
+    if binding is None or not binding.api_key:
         return False
     try:
+        clean_key = clean_no_control_chars(binding.api_key, field_name="api_key")
+        raw_jwt = _get_jwt_token(binding)
+        if not clean_key or not raw_jwt:
+            return False
         normalize_bearer_token(raw_jwt)
     except ContractError:
         return False
@@ -195,17 +206,49 @@ def has_usable_angelone_session(binding: CredentialBinding | None) -> bool:
 
 def has_refreshable_angelone_session(binding: CredentialBinding | None) -> bool:
     """Return True if `binding` holds `api_key` and `refresh_token` for `generateTokens`."""
-    if binding is None or not binding.api_key or not binding.api_key.strip():
+    if binding is None or not binding.api_key:
         return False
-    return bool(_get_refresh_token(binding))
+    try:
+        clean_key = clean_no_control_chars(binding.api_key, field_name="api_key")
+        clean_rt = clean_no_control_chars(_get_refresh_token(binding), field_name="refresh_token")
+    except ContractError:
+        return False
+    return bool(clean_key and clean_rt)
 
 
 def has_usable_angelone_ws_session(binding: CredentialBinding | None) -> bool:
     """Return True if `binding` holds all 4 tokens required by WebSocket Streaming 2.0."""
     if not has_usable_angelone_session(binding) or binding is None:
         return False
-    client_code = str(binding.public_metadata.get("client_code") or "").strip()
-    return bool(client_code and _get_feed_token(binding))
+    try:
+        client_code = clean_no_control_chars(
+            binding.public_metadata.get("client_code"), field_name="client_code"
+        )
+        feed_tok = clean_no_control_chars(_get_feed_token(binding), field_name="feed_token")
+    except ContractError:
+        return False
+    return bool(client_code and feed_tok)
+
+
+def _validate_publisher_redirect_url(raw_url: object) -> str:
+    """Validate OAuth `redirect_url` scheme, hostname, userinfo, and fragment safety."""
+    cleaned = clean_no_control_chars(raw_url, field_name="redirect_url")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ContractError("[ANGELONE] redirect_url must include a valid hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError("[ANGELONE] redirect_url must not contain embedded userinfo")
+    if parsed.fragment:
+        raise ContractError("[ANGELONE] redirect_url must not contain a URL fragment")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and hostname in {"localhost", "127.0.0.1", "::1"}:
+        return cleaned
+    raise ContractError(
+        f"[ANGELONE] redirect_url must use https:// (or loopback http://localhost), got {cleaned!r}"
+    )
 
 
 def build_publisher_login_url(
@@ -216,17 +259,19 @@ def build_publisher_login_url(
     environment: AngelOneEnvironment = "live",
 ) -> str:
     """Build official SmartAPI Publisher OAuth login URL."""
-    clean_key = validate_no_control_chars(str(api_key or "").strip(), field_name="api_key")
+    clean_key = clean_no_control_chars(api_key, field_name="api_key")
     if not clean_key:
         raise ContractError("[ANGELONE] api_key is required to build publisher login URL")
     profile = resolve_endpoint_profile(environment)
     params: dict[str, str] = {"api_key": clean_key}
-    if redirect_url is not None and str(redirect_url).strip():
-        params["redirect_url"] = validate_no_control_chars(
-            str(redirect_url).strip(), field_name="redirect_url"
-        )
-    if state is not None and str(state).strip():
-        params["state"] = validate_no_control_chars(str(state).strip(), field_name="state")
+    if redirect_url is not None:
+        redir_clean = clean_no_control_chars(redirect_url, field_name="redirect_url")
+        if redir_clean:
+            params["redirect_url"] = _validate_publisher_redirect_url(redir_clean)
+    if state is not None:
+        state_clean = clean_no_control_chars(state, field_name="state")
+        if state_clean:
+            params["state"] = state_clean
     return f"{profile.publisher_login_url}?{urlencode(params)}"
 
 
@@ -236,7 +281,7 @@ def extract_tokens_from_redirect(
     expected_state: str | None = None,
 ) -> dict[str, str]:
     """Extract `auth_token`, optional `feed_token`/`refresh_token`, and verify OAuth `state`."""
-    raw = str(redirect_url or "").strip()
+    raw = clean_no_control_chars(redirect_url, field_name="redirect_url")
     if not raw:
         raise ContractError("[ANGELONE] redirect_url must not be empty")
     parsed = urlparse(raw)
@@ -250,25 +295,21 @@ def extract_tokens_from_redirect(
 
     out: dict[str, str] = {"jwt_token": auth_tok}
     feed_candidates = qs.get("feed_token") or qs.get("feedToken") or []
-    if feed_candidates and str(feed_candidates[0]).strip():
-        out["feed_token"] = validate_no_control_chars(
-            str(feed_candidates[0]).strip(), field_name="feed_token"
-        )
+    if feed_candidates:
+        feed_val = clean_no_control_chars(feed_candidates[0], field_name="feed_token")
+        if feed_val:
+            out["feed_token"] = feed_val
     refresh_candidates = qs.get("refresh_token") or qs.get("refreshToken") or []
-    if refresh_candidates and str(refresh_candidates[0]).strip():
-        out["refresh_token"] = validate_no_control_chars(
-            str(refresh_candidates[0]).strip(), field_name="refresh_token"
-        )
+    if refresh_candidates:
+        ref_val = clean_no_control_chars(refresh_candidates[0], field_name="refresh_token")
+        if ref_val:
+            out["refresh_token"] = ref_val
     state_candidates = qs.get("state") or []
     returned_state = (
-        validate_no_control_chars(str(state_candidates[0]).strip(), field_name="state")
-        if (state_candidates and str(state_candidates[0]).strip())
-        else ""
+        clean_no_control_chars(state_candidates[0], field_name="state") if state_candidates else ""
     )
     if expected_state is not None:
-        clean_expected = validate_no_control_chars(
-            str(expected_state).strip(), field_name="expected_state"
-        )
+        clean_expected = clean_no_control_chars(expected_state, field_name="expected_state")
         if (
             not clean_expected
             or not returned_state
@@ -291,9 +332,9 @@ def build_login_payload(
     state: str | None = None,
 ) -> dict[str, str]:
     """Construct official `POST /rest/auth/angelbroking/user/v1/loginByPassword` JSON body."""
-    cc = validate_no_control_chars(str(client_code or "").strip().upper(), field_name="clientcode")
-    pwd = validate_no_control_chars(str(password or "").strip(), field_name="password")
-    totp_clean = validate_no_control_chars(str(totp or "").strip(), field_name="totp")
+    cc = clean_no_control_chars(client_code, field_name="clientcode").upper()
+    pwd = clean_no_control_chars(password, field_name="password")
+    totp_clean = clean_no_control_chars(totp, field_name="totp")
     if not cc:
         raise ContractError("[ANGELONE] clientcode must not be empty")
     if not pwd:
@@ -305,14 +346,16 @@ def build_login_payload(
         "password": pwd,
         "totp": totp_clean,
     }
-    if state is not None and str(state).strip():
-        payload["state"] = validate_no_control_chars(str(state).strip(), field_name="state")
+    if state is not None:
+        state_clean = clean_no_control_chars(state, field_name="state")
+        if state_clean:
+            payload["state"] = state_clean
     return payload
 
 
 def build_refresh_token_payload(refresh_token: str) -> dict[str, str]:
     """Construct official `POST /rest/auth/angelbroking/jwt/v1/generateTokens` JSON body."""
-    rt = validate_no_control_chars(str(refresh_token or "").strip(), field_name="refreshToken")
+    rt = clean_no_control_chars(refresh_token, field_name="refreshToken")
     if not rt:
         raise ContractError("[ANGELONE] refreshToken must not be empty")
     return {"refreshToken": rt}
@@ -326,13 +369,17 @@ def build_smartapi_headers(
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build mandatory Angel One SmartAPI REST HTTP headers."""
-    if binding is None or not binding.api_key or not binding.api_key.strip():
+    if binding is None or not binding.api_key:
         raise ContractError(
             "[ANGELONE] Missing mandatory api_key (X-PrivateKey) in CredentialBinding"
         )
 
     meta = device_meta if device_meta is not None else AngelOneClientDeviceMeta()
-    api_key = validate_no_control_chars(binding.api_key.strip(), field_name="X-PrivateKey")
+    api_key = clean_no_control_chars(binding.api_key, field_name="X-PrivateKey")
+    if not api_key:
+        raise ContractError(
+            "[ANGELONE] Missing mandatory api_key (X-PrivateKey) in CredentialBinding"
+        )
 
     headers: dict[str, str] = {
         "Content-Type": "application/json",
@@ -347,7 +394,7 @@ def build_smartapi_headers(
 
     if include_authorization:
         raw_jwt = _get_jwt_token(binding)
-        if not raw_jwt:
+        if not raw_jwt or not raw_jwt.strip(" "):
             raise ContractError(
                 "[ANGELONE] Authenticated request requires jwt_token (AG8003 Token missing)"
             )
@@ -356,8 +403,10 @@ def build_smartapi_headers(
 
     if extra_headers:
         for k, v in extra_headers.items():
-            clean_k = validate_no_control_chars(str(k).strip(), field_name="header_name")
-            clean_v = validate_no_control_chars(str(v).strip(), field_name=clean_k)
+            clean_k = clean_no_control_chars(k, field_name="header_name")
+            if not clean_k:
+                raise ContractError("[ANGELONE] header_name must not be empty")
+            clean_v = clean_no_control_chars(v, field_name=clean_k)
             headers[clean_k] = clean_v
 
     return headers
@@ -373,20 +422,22 @@ def build_websocket_headers(
     Official WS 2.0 & Order Status WS require:
     `Authorization`, `x-api-key`, `x-client-code`, `x-feed-token`.
     """
-    if binding is None or not binding.api_key or not binding.api_key.strip():
+    if binding is None or not binding.api_key:
         raise ContractError("[ANGELONE] WebSocket connection requires api_key (x-api-key)")
-    api_key = validate_no_control_chars(binding.api_key.strip(), field_name="x-api-key")
+    api_key = clean_no_control_chars(binding.api_key, field_name="x-api-key")
+    if not api_key:
+        raise ContractError("[ANGELONE] WebSocket connection requires api_key (x-api-key)")
     raw_jwt = _get_jwt_token(binding)
-    if not raw_jwt:
+    if not raw_jwt or not raw_jwt.strip(" "):
         raise ContractError("[ANGELONE] WebSocket connection requires jwt_token (Authorization)")
     clean_jwt = normalize_bearer_token(raw_jwt)
-    client_code = validate_no_control_chars(
-        str(binding.public_metadata.get("client_code") or "").strip().upper(),
+    client_code = clean_no_control_chars(
+        binding.public_metadata.get("client_code"),
         field_name="x-client-code",
-    )
+    ).upper()
     if not client_code:
         raise ContractError("[ANGELONE] WebSocket connection requires client_code (x-client-code)")
-    feed_token = validate_no_control_chars(
+    feed_token = clean_no_control_chars(
         _get_feed_token(binding),
         field_name="x-feed-token",
     )

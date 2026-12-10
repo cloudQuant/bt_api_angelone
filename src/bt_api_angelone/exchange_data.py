@@ -21,6 +21,7 @@ from typing import Any
 from bt_api_base.containers.exchanges.exchange_data import ExchangeData
 from bt_api_base.contracts.errors import ContractError
 
+from bt_api_angelone.auth import clean_no_control_chars
 from bt_api_angelone.environment import (
     AngelOneEndpointProfile,
     AngelOneEnvironment,
@@ -174,7 +175,33 @@ class AngelOneExchangeData(ExchangeData):
         if not path:
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
         if params:
-            return path.format(**params)
+            safe_params: dict[str, str] = {}
+            for name, raw_val in params.items():
+                if raw_val is None or isinstance(raw_val, bool):
+                    raise ContractError(
+                        f"[{self.exchange_name}] Path parameter {name!r} must be a non-empty string"
+                    )
+                clean_val = clean_no_control_chars(raw_val, field_name=name)
+                if (
+                    not clean_val
+                    or ".." in clean_val
+                    or any(ch in clean_val for ch in ("/", "\\", "?", "#", "%"))
+                ):
+                    raise ContractError(
+                        f"[{self.exchange_name}] Illegal path segment value for {name!r}: "
+                        f"{raw_val!r}"
+                    )
+                safe_params[name] = clean_val
+            try:
+                return path.format(**safe_params)
+            except KeyError as exc:
+                raise ContractError(
+                    f"[{self.exchange_name}] Missing required path parameter {exc} for {key!r}"
+                ) from exc
+        if "{" in path and "}" in path:
+            raise ContractError(
+                f"[{self.exchange_name}] REST endpoint {key!r} requires path parameters"
+            )
         return path
 
     def get_rest_url(self, key: str, **params: str) -> tuple[str, str]:
