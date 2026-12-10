@@ -57,6 +57,15 @@ _EXCHANGE_ALIASES: dict[str, str] = {
     "NSECD": "CDS",
 }
 
+_EQUITY_SERIES_SUFFIXES: tuple[str, ...] = (
+    "-EQ",
+    "-BE",
+    "-BZ",
+    "-BL",
+    "-SM",
+    "-ST",
+)
+
 # Official WebSocket Streaming 2.0 `exchangeType` integer codes
 EXCHANGE_TO_WS_TYPE: dict[str, int] = {
     "NSE": 1,
@@ -71,16 +80,23 @@ WS_TYPE_TO_EXCHANGE: dict[int, str] = {v: k for k, v in EXCHANGE_TO_WS_TYPE.item
 _CANONICAL_RE = re.compile(r"^([A-Z0-9_]+):([0-9]+)$")
 
 __all__ = [
-    "AngelOneSymbolCodec",
     "DISCONTINUED_ANGELONE_EXCHANGES",
     "EXCHANGE_TO_WS_TYPE",
     "VALID_ANGELONE_EXCHANGES",
     "WS_TYPE_TO_EXCHANGE",
+    "AngelOneSymbolCodec",
     "build_default_angelone_specs",
     "build_default_trading_symbols",
     "normalize_angelone_exchange",
     "parse_angelone_symbol",
 ]
+
+
+def _strip_equity_series_suffix(symbol_upper: str) -> str:
+    for suffix in _EQUITY_SERIES_SUFFIXES:
+        if symbol_upper.endswith(suffix) and len(symbol_upper) > len(suffix):
+            return symbol_upper[: -len(suffix)]
+    return symbol_upper
 
 
 def normalize_angelone_exchange(raw_exchange: str) -> str:
@@ -157,7 +173,7 @@ class AngelOneSymbolCodec(SymbolCodecPort):
             raise AmbiguousInstrumentError(self.venue, str(symbol), candidates=0)
         validate_no_control_chars(raw, field_name="symbol")
 
-        # Fast path: `<EXCHANGE>:<NUMERIC_TOKEN>`
+        # Fast path: `<EXCHANGE>:<NUMERIC_TOKEN>` (with leading-zero normalization)
         try:
             exch, token = parse_angelone_symbol(raw)
             canon = f"{exch}:{token}"
@@ -185,7 +201,7 @@ class AngelOneSymbolCodec(SymbolCodecPort):
             if not catalog:
                 raise
 
-        # Catalog lookup by `<EXCHANGE>:<TRADINGSYMBOL>` or unique `<TRADINGSYMBOL>`
+        # Catalog lookup by `<EXCHANGE>:<TRADINGSYMBOL>`, `<TRADINGSYMBOL>`, or bare numeric token
         upper = raw.upper()
         exch_filter: str | None = None
         ticker_query = upper
@@ -193,6 +209,13 @@ class AngelOneSymbolCodec(SymbolCodecPort):
             lhs, rhs = upper.split(":", 1)
             exch_filter = normalize_angelone_exchange(lhs)
             ticker_query = rhs.strip()
+
+        query_tok = (
+            str(int(ticker_query)) if (ticker_query.isdigit() and int(ticker_query) > 0) else ""
+        )
+        query_has_explicit_series = any(
+            ticker_query.endswith(sfx) for sfx in _EQUITY_SERIES_SUFFIXES
+        )
 
         matches: list[InstrumentId] = []
         for spec in catalog or ():
@@ -202,11 +225,15 @@ class AngelOneSymbolCodec(SymbolCodecPort):
             if exch_filter is not None and iid.exchange_code != exch_filter:
                 continue
             base = (iid.base_ccy or "").upper()
-            base_root = base[:-3] if base.endswith("-EQ") else base
+            base_root = _strip_equity_series_suffix(base)
+            native_upper = iid.native_symbol.upper()
+            native_norm = str(int(native_upper)) if native_upper.isdigit() else native_upper
+
             if (
                 base == ticker_query
-                or base_root == ticker_query
-                or iid.native_symbol.upper() == ticker_query
+                or (not query_has_explicit_series and base_root == ticker_query)
+                or native_upper == ticker_query
+                or (query_tok and native_norm == query_tok)
             ):
                 matches.append(iid)
 

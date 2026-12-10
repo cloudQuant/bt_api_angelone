@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from bt_api_angelone.feeds.stock import AngelOneRequestDataStock
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_angelone_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scrub host `ANGELONE_*` environment variables before every test for hermetic isolation."""
+    for key in list(os.environ):
+        if key.upper().startswith("ANGELONE_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def load_golden_text(filename: str) -> str:
