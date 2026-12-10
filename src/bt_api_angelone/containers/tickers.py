@@ -44,13 +44,30 @@ def extract_angelone_quote_row(
     """Extract `(quote_row, is_ws_scaled)` from REST `/market/v1/quote/`, `getLtpData`, or WS."""
     want_exch: str | None = None
     want_tok: str | None = None
-    if target_symbol and ":" in target_symbol:
-        lhs, rhs = target_symbol.strip().upper().split(":", 1)
-        want_exch, want_tok = lhs.strip(), rhs.strip()
+    if target_symbol:
+        clean_sym = target_symbol.strip().upper()
+        if ":" in clean_sym:
+            lhs, rhs = clean_sym.split(":", 1)
+            want_exch, want_tok = lhs.strip(), rhs.strip()
+        elif clean_sym.isdigit():
+            want_tok = clean_sym
+
+    def _matches_row(row: Mapping[str, Any]) -> bool:
+        if not want_tok:
+            return True
+        r_exch = str(row.get("exchange") or "").strip().upper()
+        if not r_exch and isinstance(row.get("exchange_type"), int):
+            r_exch = WS_TYPE_TO_EXCHANGE.get(int(row["exchange_type"]), "")
+        r_tok = str(
+            row.get("symbolToken") or row.get("symboltoken") or row.get("token") or ""
+        ).strip()
+        if not r_tok:
+            return True
+        return r_tok == want_tok and (not want_exch or not r_exch or r_exch == want_exch)
 
     if isinstance(raw, Mapping):
         if "subscription_mode" in raw or "last_traded_price" in raw:
-            return raw, True
+            return (raw, True) if _matches_row(raw) else ({}, True)
         data = raw.get("data")
         if isinstance(data, Mapping):
             fetched = data.get("fetched")
@@ -59,17 +76,38 @@ def extract_angelone_quote_row(
                 if want_tok:
                     for r in rows:
                         r_exch = str(r.get("exchange") or "").strip().upper()
-                        r_tok = str(r.get("symbolToken") or r.get("symboltoken") or "").strip()
+                        r_tok = str(
+                            r.get("symbolToken") or r.get("symboltoken") or r.get("token") or ""
+                        ).strip()
                         if r_tok == want_tok and (not want_exch or r_exch == want_exch):
                             return r, False
+                    return {}, False
                 return (rows[0], False) if rows else ({}, False)
-            return data, False
-        if isinstance(data, list) and data and isinstance(data[0], Mapping):
-            return data[0], False
-        return raw, False
-    if isinstance(raw, list) and raw and isinstance(raw[0], Mapping):
-        row = raw[0]
-        return row, ("subscription_mode" in row or "last_traded_price" in row)
+            return (data, False) if _matches_row(data) else ({}, False)
+        if isinstance(data, list):
+            rows = [r for r in data if isinstance(r, Mapping)]
+            if want_tok:
+                for r in rows:
+                    r_exch = str(r.get("exchange") or "").strip().upper()
+                    r_tok = str(
+                        r.get("symbolToken") or r.get("symboltoken") or r.get("token") or ""
+                    ).strip()
+                    if r_tok == want_tok and (not want_exch or r_exch == want_exch):
+                        return r, False
+                return {}, False
+            return (rows[0], False) if rows else ({}, False)
+        return (raw, False) if _matches_row(raw) else ({}, False)
+    if isinstance(raw, list):
+        rows = [r for r in raw if isinstance(r, Mapping)]
+        if not rows:
+            return {}, False
+        is_ws = "subscription_mode" in rows[0] or "last_traded_price" in rows[0]
+        if want_tok:
+            for r in rows:
+                if _matches_row(r):
+                    return r, is_ws
+            return {}, is_ws
+        return rows[0], is_ws
     return {}, False
 
 

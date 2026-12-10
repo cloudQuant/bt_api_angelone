@@ -21,6 +21,7 @@ Critical Angel One SmartAPI domain invariants enforced here:
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -37,8 +38,10 @@ from bt_api_base.contracts.plugins import VenueNormalizationSpec
 _IST = ZoneInfo("Asia/Kolkata")
 _PAISE_DIVISOR = Decimal("100")
 _CDS_DIVISOR = Decimal("10000000")
+_MAX_VALID_EPOCH_SECONDS = 253_402_300_799.0  # 9999-12-31T23:59:59Z
 _TAG_ALNUM_RE = re.compile(r"^[A-Za-z0-9_-]{1,19}$")
 _TIME_ONLY_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
+_NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 ANGELONE_MAX_ORDERTAG_LEN = 19
 ALLOWED_ANGELONE_QUANTITY_UNITS: frozenset[str] = frozenset({"shares", "lots", "base"})
@@ -97,6 +100,7 @@ __all__ = [
     "resolve_order_quantity_shares",
     "scaled_raw_price_to_inr",
     "to_decimal",
+    "try_parse_angelone_timestamp_utc",
     "validate_angelone_quantity_unit",
 ]
 
@@ -168,36 +172,48 @@ def scaled_raw_price_to_inr(
     return dec / divisor
 
 
-def parse_angelone_timestamp_utc(
+def _epoch_value_to_utc(raw_num: float) -> datetime | None:
+    if not math.isfinite(raw_num) or raw_num <= 0.0:
+        return None
+    sec = raw_num / 1000.0 if raw_num > 10_000_000_000.0 else raw_num
+    if sec <= 0.0 or sec > _MAX_VALID_EPOCH_SECONDS:
+        return None
+    try:
+        return datetime.fromtimestamp(sec, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def try_parse_angelone_timestamp_utc(
     raw_ts: Any,
     *,
     reference_ist_date: date | None = None,
-) -> datetime:
-    """Parse SmartAPI IST timestamps, ISO-8601 strings, intraday `HH:MM:SS`, or epoch ms to UTC."""
+) -> datetime | None:
+    """Strictly parse SmartAPI IST timestamps, ISO-8601, `HH:MM:SS`, or epoch ms to UTC.
+
+    Returns `None` instead of fabricating `datetime.now(UTC)` when `raw_ts` is empty, zero,
+    out of range, or unparseable garbage.
+    """
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=_IST).astimezone(UTC)
         return raw_ts.astimezone(UTC)
 
-    if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
-        val = float(raw_ts)
-        if val <= 0:
-            return datetime.now(UTC)
-        if val > 10_000_000_000:
-            val /= 1000.0
-        return datetime.fromtimestamp(val, tz=UTC)
+    if isinstance(raw_ts, int | float):
+        return _epoch_value_to_utc(float(raw_ts))
 
-    text = str(raw_ts or "").strip()
+    text = str(raw_ts).strip()
     if not text or text == "0":
-        return datetime.now(UTC)
+        return None
 
-    if text.isdigit():
-        val = float(text)
-        if val <= 0:
-            return datetime.now(UTC)
-        if val > 10_000_000_000:
-            val /= 1000.0
-        return datetime.fromtimestamp(val, tz=UTC)
+    if _NUMERIC_EPOCH_RE.match(text):
+        try:
+            num_val = float(text)
+        except ValueError:
+            return None
+        return _epoch_value_to_utc(num_val)
 
     # Intraday `getTradeBook` `filltime`: `"13:27:53"`
     time_match = _TIME_ONLY_RE.match(text)
@@ -212,6 +228,7 @@ def parse_angelone_timestamp_utc(
             return datetime(
                 ref_day.year, ref_day.month, ref_day.day, hh, mm, ss, tzinfo=_IST
             ).astimezone(UTC)
+        return None
 
     try:
         iso_dt = datetime.fromisoformat(text)
@@ -228,7 +245,17 @@ def parse_angelone_timestamp_utc(
         except ValueError:
             continue
 
-    return datetime.now(UTC)
+    return None
+
+
+def parse_angelone_timestamp_utc(
+    raw_ts: Any,
+    *,
+    reference_ist_date: date | None = None,
+) -> datetime:
+    """Parse SmartAPI IST timestamps, ISO-8601 strings, intraday `HH:MM:SS`, or epoch ms to UTC."""
+    parsed = try_parse_angelone_timestamp_utc(raw_ts, reference_ist_date=reference_ist_date)
+    return parsed if parsed is not None else datetime.now(UTC)
 
 
 def format_angelone_candle_ist(dt_utc: datetime) -> str:

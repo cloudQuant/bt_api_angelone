@@ -2,7 +2,8 @@
 
 Supports:
 1. `GET /rest/secure/angelbroking/order/v1/getPosition` (`netqty`, `buyqty`, `sellqty`,
-   `buyavgprice`, `sellavgprice`, `avgnetprice`, `netprice`, `ltp`, `unrealised`, `realised`).
+   `cfbuyqty`, `cfsellqty`, `totalbuyavgprice`, `totalsellavgprice`, `buyavgprice`,
+   `sellavgprice`, `avgnetprice`, `netprice`, `ltp`, `unrealised`, `realised`).
 2. `GET /rest/secure/angelbroking/portfolio/v1/getHolding` (`data: [...]`).
 3. `GET /rest/secure/angelbroking/portfolio/v1/getAllHolding` (`data.holdings` & `totalholding`).
 """
@@ -30,6 +31,16 @@ __all__ = [
 ]
 
 
+def _first_positive_decimal(*candidates: Any) -> Decimal:
+    for cand in candidates:
+        if cand is None or isinstance(cand, bool):
+            continue
+        dec = to_decimal(cand, "0")
+        if dec > Decimal("0"):
+            return dec
+    return Decimal("0")
+
+
 def extract_angelone_position_row(
     raw: Any,
     *,
@@ -54,9 +65,16 @@ def extract_angelone_position_row(
     if not rows:
         return {}
     if target_token:
-        want = target_token.split(":", 1)[-1].strip()
+        clean_target = target_token.strip().upper()
+        if ":" in clean_target:
+            lhs, rhs = clean_target.split(":", 1)
+            want_exch, want_tok = lhs.strip(), rhs.strip()
+        else:
+            want_exch, want_tok = "", clean_target
         for r in rows:
-            if str(r.get("symboltoken") or "").strip() == want:
+            r_tok = str(r.get("symboltoken") or r.get("symbolToken") or "").strip()
+            r_exch = str(r.get("exchange") or "").strip().upper()
+            if r_tok == want_tok and (not want_exch or not r_exch or r_exch == want_exch):
                 return r
         return {}
     return rows[0]
@@ -92,9 +110,14 @@ class AngelOnePositionData(PositionData):
             )
             self.has_been_json_encoded = True
 
-        row = extract_angelone_position_row(self.position_data, target_token=self._target_token)
+        eff_target = self._target_token or (
+            self.symbol_name if self.symbol_name and ":" in self.symbol_name else None
+        )
+        row = extract_angelone_position_row(self.position_data, target_token=eff_target)
         exch = str(row.get("exchange") or "").strip().upper()
-        tok = row.get("symboltoken")
+        tok = (
+            row.get("symboltoken") if row.get("symboltoken") is not None else row.get("symbolToken")
+        )
         self.position_symbol_name = (
             f"{exch}:{tok}" if exch and tok not in (None, "") else self.symbol_name
         )
@@ -114,30 +137,30 @@ class AngelOnePositionData(PositionData):
 
         # Case 2: Trading Position (`getPosition`)
         self.margin_type = str(row.get("producttype") or "").strip().upper() or None
-        if row.get("netqty") is not None:
+        if row.get("netqty") is not None and str(row.get("netqty")).strip() != "":
             net_qty = to_decimal(row.get("netqty"), "0")
         else:
-            net_qty = to_decimal(row.get("buyqty"), "0") - to_decimal(row.get("sellqty"), "0")
+            buy_qty = to_decimal(row.get("buyqty"), "0") + to_decimal(row.get("cfbuyqty"), "0")
+            sell_qty = to_decimal(row.get("sellqty"), "0") + to_decimal(row.get("cfsellqty"), "0")
+            net_qty = buy_qty - sell_qty
 
         self.position_volume = float(abs(net_qty))
         if net_qty > Decimal("0"):
             self.position_side = "LONG"
-            avg_dec = to_decimal(
-                row.get("totalbuyavgprice")
-                or row.get("buyavgprice")
-                or row.get("avgnetprice")
-                or row.get("netprice"),
-                "0",
+            avg_dec = _first_positive_decimal(
+                row.get("totalbuyavgprice"),
+                row.get("buyavgprice"),
+                row.get("avgnetprice"),
+                row.get("netprice"),
             )
             self.avg_price = float(avg_dec)
         elif net_qty < Decimal("0"):
             self.position_side = "SHORT"
-            avg_dec = to_decimal(
-                row.get("totalsellavgprice")
-                or row.get("sellavgprice")
-                or row.get("avgnetprice")
-                or row.get("netprice"),
-                "0",
+            avg_dec = _first_positive_decimal(
+                row.get("totalsellavgprice"),
+                row.get("sellavgprice"),
+                row.get("avgnetprice"),
+                row.get("netprice"),
             )
             self.avg_price = float(avg_dec)
         else:

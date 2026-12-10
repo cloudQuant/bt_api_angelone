@@ -97,7 +97,9 @@ class AngelOneTradeData(TradeData):
         self.trade_type = str(row.get("producttype") or "").strip().upper() or None
         self.trade_price = opt_decimal_float(row.get("fillprice"))
         self.trade_volume = opt_decimal_float(row.get("fillsize"))
-        self.trade_time = parse_epoch_seconds(row.get("filltime"))
+        self.trade_time = parse_epoch_seconds(
+            row.get("filltime") or row.get("exchtime") or row.get("updatetime")
+        )
         self.server_time = self.trade_time
         self.trade_fee = 0.0
         self.trade_fee_symbol = "INR"

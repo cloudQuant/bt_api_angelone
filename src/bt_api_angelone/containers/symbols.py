@@ -37,10 +37,25 @@ def _extract_scrip_row(raw: Any, *, target_token: str | None = None) -> Mapping[
     if not rows:
         return {}
     if target_token is not None:
-        want = str(target_token).strip()
+        clean_target = str(target_token).strip().upper()
+        if ":" in clean_target:
+            lhs, rhs = clean_target.split(":", 1)
+            try:
+                want_exch = normalize_angelone_exchange(lhs)
+            except Exception:
+                want_exch = lhs.strip()
+            want_tok = rhs.strip()
+        else:
+            want_exch = ""
+            want_tok = clean_target
         for r in rows:
             tok = str(r.get("token") or r.get("symboltoken") or "").strip()
-            if tok == want:
+            raw_ex = str(r.get("exch_seg") or r.get("exchange") or "").strip().upper()
+            try:
+                norm_ex = normalize_angelone_exchange(raw_ex) if raw_ex else ""
+            except Exception:
+                norm_ex = raw_ex
+            if tok == want_tok and (not want_exch or not norm_ex or norm_ex == want_exch):
                 return r
         return {}
     return rows[0]

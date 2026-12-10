@@ -84,14 +84,25 @@ def map_angelone_container_order_status(
     *,
     ws_status_code: str | None = None,
     is_place_ack: bool = False,
+    filled_qty: float | None = None,
+    total_qty: float | None = None,
 ) -> OrderStatus:
     text = str(raw_status or "").strip().upper()
     if not text and ws_status_code:
         mapped = WS_ORDER_STATUS_CODE_MAP.get(ws_status_code.strip().upper(), "")
         text = mapped.upper()
     if not text:
-        return OrderStatus.SUBMITTED if is_place_ack else OrderStatus.UNKNOWN
-    return _ANGELONE_CONTAINER_STATUS_MAP.get(text, OrderStatus.UNKNOWN)
+        base = OrderStatus.SUBMITTED if is_place_ack else OrderStatus.UNKNOWN
+    else:
+        base = _ANGELONE_CONTAINER_STATUS_MAP.get(text, OrderStatus.UNKNOWN)
+
+    if base in {OrderStatus.ACCEPTED, OrderStatus.SUBMITTED} and (
+        filled_qty is not None and filled_qty > 0.0
+    ):
+        if total_qty is not None and total_qty > 0.0 and filled_qty >= total_qty:
+            return OrderStatus.COMPLETED
+        return OrderStatus.PARTIAL
+    return base
 
 
 def extract_angelone_order_row(
@@ -200,7 +211,11 @@ class AngelOneOrderData(OrderData):
         self.stop_loss_trigger_price = opt_decimal_float(row.get("triggerprice"))
         raw_st = row.get("orderstatus") if row.get("orderstatus") is not None else row.get("status")
         self.order_status = map_angelone_container_order_status(
-            raw_st, ws_status_code=ws_code, is_place_ack=is_place_ack
+            raw_st,
+            ws_status_code=ws_code,
+            is_place_ack=is_place_ack,
+            filled_qty=self.executed_qty,
+            total_qty=self.order_size,
         )
         self.server_time = parse_epoch_seconds(
             row.get("exchorderupdatetime") or row.get("updatetime") or row.get("exchtime")

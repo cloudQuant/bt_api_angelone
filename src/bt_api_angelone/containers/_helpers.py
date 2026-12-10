@@ -11,9 +11,9 @@ from typing import Any
 from bt_api_base.contracts.errors import MalformedPayloadError
 
 from bt_api_angelone.normalization import (
-    parse_angelone_timestamp_utc,
     scaled_raw_price_to_inr,
     to_decimal,
+    try_parse_angelone_timestamp_utc,
 )
 
 __all__ = [
@@ -75,13 +75,9 @@ def opt_scaled_float(raw: Any, *, exchange: str | int = "NSE") -> float | None:
 
 
 def parse_epoch_seconds(raw_ts: Any) -> float | None:
-    """Parse SmartAPI IST timestamp or epoch ms into Unix epoch seconds, or `None` if empty."""
-    if raw_ts is None or isinstance(raw_ts, bool):
-        return None
-    text = str(raw_ts).strip()
-    if not text or text == "0":
-        return None
-    return parse_angelone_timestamp_utc(raw_ts).timestamp()
+    """Parse SmartAPI IST timestamp or epoch ms into Unix epoch seconds, or `None` if invalid."""
+    parsed = try_parse_angelone_timestamp_utc(raw_ts)
+    return parsed.timestamp() if parsed is not None else None
 
 
 def extract_rms_metrics(raw: Any) -> dict[str, Decimal]:
