@@ -1,0 +1,59 @@
+# Iteration 01: `bt_api_angelone` 全仓 BugHunter 与安全审计改进迭代计划
+
+- **审计日期**：2026-12-10
+- **审计基线**：`dev` 分支 `cb1b7c2`（`main` 分支保持 `f886aa2` 未动）
+- **审计技能**：`claude-bughunter`（状态机转移、并发锁覆盖、资源生命周期、数值/布尔/零值边界探针）+ `security-audit-skill`（反 SSRF 与授信主机白名单、OAuth `state` 常量时间校验、全链路凭据/PII 脱敏、WebSocket DoS 防护、CI/CD 供应链最小权限）
+- **审计范围**：100% 覆盖 `src/bt_api_angelone/` 全部 27 个 Python 源文件、`tests/` 全部 7 个测试文件与 19 份 golden 样本、`pyproject.toml`、`README.md` 及 `.github/workflows/{ci,release}.yml`
+- **执行门禁**：逐项独立修复 -> 补充确定性离线回归单测 -> `ruff check` + `ruff format --check` + 严格 `mypy` + 双模式 `pytest -W error::ResourceWarning`（L1+L2 与纯 L1+L0）全绿 -> 独立原子提交（`BHS-01..BHS-09`）
+
+## 一、已核实缺陷、安全隐患与优化项总览
+
+| 编号 | 严重度 | 类别 | 定位文件（行号） | 问题摘要 | 状态 | 提交哈希 |
+|---|---|---|---|---|---|---|
+| `BHS-01` | High | 安全 / 反 SSRF / OAuth State / 脱敏 | `environment.py:163-243`, `websocket.py:124-141`, `auth.py:240-272`, `errors.py:51-57,159-163,222-289`, `feeds/request_base.py:458-466` | `live` 模式下 `validate_environment_url` 与 `_validate_wss_url` 未限制授信主机且未拦截私网/链路本地/保留 IP（携带 `Authorization`、`X-PrivateKey`、`x-feed-token` 存在凭据外泄与 SSRF 风险），也未拒绝含用户凭据或查询串的基地址；`extract_tokens_from_redirect` 缺失 `hmac.compare_digest` OAuth `expected_state` 防 CSRF 校验；`redact_angelone_sensitive_data` 漏脱敏裸三段式 JWT、`mpin`/`pin`/`auth_token` 与 eDIS `pan`/`boid`，且 `AngelOneErrorTranslator` 原样暴露未脱敏 `raw_response` | Pending | TBD |
+| `BHS-02` | Medium | 导入性能 / 副作用隔离 | `__init__.py:1-51` | 顶层 `__init__.py` 在导入期立即加载 `httpx`、`ssl`、`Feed`、`HttpEngine`、`AngelOneDirectWriteProvider`、`AngelOneLiveRouteDriver`、双 WebSocket 流与全部 8 类容器，导致 `bt_api.providers` 入口点发现阶段加载全部重型模块 | Pending | TBD |
+| `BHS-03` | High | 写安全 / 价格与状态校验 / LRU 泄漏 | `direct_write_provider.py:424-449,488,570-585,638-705,745-1005`, `errors.py:276,322-348` | `_validate_price_against_spec` 仅校验 `price % tick_size != 0` 而漏判 `price <= 0`（`0` 与负数均能整除 `0.05`）；`LIMIT`/`STOP_LIMIT` 在 `price=None` 或 `<=0` 时未拒单而向线端发送 `"price": "0"`；未知 `OrderType` 在 `else` 分支静默回退为实盘 `LIMIT` 单；`disclosed_quantity` 未拦截 `bool`/负数/超总量/F&O 分部；改撤单未拦截终态订单、改单未校验 `new_quantity < filled_quantity`、`max_qty` 与 `MCX+IOC`，空标的撤单硬编码回退 `"NSE:3045"`；`_record_tracked_order` 淘汰时漏删 `_order_id_by_tag` 造成内存泄漏；`http_status` 未排除 `bool` | Pending | TBD |
+| `BHS-04` | High | HTTP 生命周期 / 并发锁 / 64MiB 主档限流 / REST 参数门禁 | `feeds/request_base.py:72-135,173-174,254-305,428-446,527-555`, `feeds/stock.py:96-123,277-318,360-660` | `timeout_sec`/`max_read_retries` 未拦截 `bool`/`NaN`/`Inf`/非正值；`_credential_binding`/`_token_issued_at_utc` 读路径与 `_trading_symbol_map` 读写缺线程锁；`logout_session()` 在远端令牌过期抛错时未在 `finally` 清理本地内存令牌；缺失 `with`/`async with` 上下文管理；`fetch_public_scrip_master` 无响应字节上限（超大包 OOM 风险）且未封装网络/JSON 异常；默认限频器漏配 `getProfile`（`3/s`）与 `getLtpData`/`details`/`convertPosition`/`margin`/`gtt/rule*`（`10/s`）；`make_order` 未知类型静默转买限价单且截断小数股数；`modify_order` 漏检 `ROBO`/`BO` 与 `MCX+IOC`；历史 K 线未拦截 `from_date > to_date` | Pending | TBD |
+| `BHS-05` | High | 容器防串标 / 部分成交状态 / 持仓均价假值 / 时间解析 | `containers/tickers.py:53-62`, `containers/orderbooks.py:108-126`, `containers/orders.py:66-81,185-189`, `containers/positions.py:57-63,121-143`, `containers/trades.py:104`, `containers/symbols.py:32-38`, `containers/_helpers.py:72-78`, `normalization.py:173-233` | 多标的批量行情 `/market/v1/quote/` 未命中目标 `symbol` 时静默返回 `rows[0]`（跨标的污染 `Ticker` 与 `OrderBook`）；`positions.py` 与 `symbols.py` 按 token 过滤时忽略交易所前缀；`AngelOneOrderData` 忽略 `"open"`/`"modified"` 下的 `filledshares > 0` 误标为 `ACCEPTED` 而非 `PARTIAL`；`AngelOnePositionData` 漏计隔夜 `cfbuyqty`/`cfsellqty` 且字符串 `"0.0"` 在 `or` 表达式中为真导致均价归零；`AngelOneTradeData` 漏取 `exchtime`；非法时间字符串静默伪造 `datetime.now(UTC)` 且缺少年份越界防护 | Pending | TBD |
+| `BHS-06` | High | WebSocket DoS 防护 / 主题退订同步 / `OrderStream` 契约完整性 | `websocket.py:345-815` | 行情与订单 WS 缺少 `4 MiB` 单帧体积上限及 `MalformedPayloadError` 封装；`AngelOneMarketStream` 以原始字符串维护 `_topics`，别名退订（如订阅 `NSE:3045` 后退订 `quote:NSE:3045`）会在重连时幽灵复活已退订标的；`seq_num == 0` 同毫秒更新 `dedup_key` 碰撞；`session_generation` 硬编码为 `1`；`AngelOneOrderStream` 缺失 `unsubscribe()`、`mark_reconciled()`、`recovery_required`、严格 `poll_events` 参数校验及动态 `tradingsymbol` 注册，且未知标的硬编码伪造 `"NSE:3045"` | Pending | TBD |
+| `BHS-07` | High | `local_paper` 资金锁事务 / 跨标的隔离 / 穿盘与止损撮合 / 空头保证金 / 有界账本 | `_paper_mixin.py:75-495` | `_paper_amend_order` 先释放原买单锁定资金再检查新单余额，余额不足拒单时永久丢失原挂单保证金锁；`_paper_amend_order`/`_paper_cancel_order` 未校验 `request.symbol == existing.symbol`（跨标的越权改撤），改单未校验数量步长/已成交下限且改价穿盘未即时撮合；`_paper_place_order` 漏拒 `FOK`、漏拒无正价 `LIMIT`、漏拒无正 `stop_price` 的止损单、漏拒带 `price` 的 `MARKET` 单；裸卖空零保证金校验且直接凭空增加可用现金；静止止损单未触发；`_paper_orders`/`_paper_fills` 无界增长 | Pending | TBD |
+| `BHS-08` | Medium | Driver 生命周期围栏 / 禁伪造 `NSE:3045` / `_bars` 有界缓存 / Typed Ports 并发安全 | `live_route_driver.py:216,303-418,687-706,868-878`, `typed_ports.py:49-195` | `subscribe_symbols_batch`、`seed_*`、`load_scrip_master_specs`、`export_hot_state`、`raw_target` 在 `close()` 后缺失 `_ensure_open()` 守卫；`_bars` 字典缓存无 LRU 容量上限；`fetch_open_orders` 对缺失 `symboltoken` 的订单默认回退 `"3045"` 伪造 `NSE:3045`；`fetch_open_orders`/`fetch_fills` 未自动回填 `(canon, tradingsymbol)` 映射；`AngelOneAccountSessionAdapter` 缺少线程锁且未在 `verify_once` 衔接可刷新校验辅助 | Pending | TBD |
+| `BHS-09` | Medium/Low | 符号编解码后缀 / 测试宿主环境隔离 / CI-CD 供应链修复 | `symbol_codec.py:175-196`, `tests/conftest.py:1-125`, `.github/workflows/ci.yml:1-46`, `.github/workflows/release.yml:1-61` | `.github/workflows/ci.yml` 仍引用旧版 `"bt_api_base>=0.15,<1.0"` 与已删除的 `bt_api_angelone` 顶层目录，缺失 `dev` 分支、`mypy`、`-W error::ResourceWarning`、`permissions: contents: read` 与 `persist-credentials: false`；`release.yml` 重复构建两次、缺 `twine check` 且混用 `id-token: write` 与强制 `PYPI_API_TOKEN`；`tests/conftest.py` 未隔离宿主 `ANGELONE_*` 环境变量；`AngelOneSymbolCodec` 目录匹配未兼容 `-BE`/`-BZ`/`-BL` 等系列后缀及前导零 token | Pending | TBD |
+
+## 二、逐项修复方案与验收标准
+
+### 1. `BHS-01`：反 SSRF 与授信主机白名单、OAuth `state` 常量时间校验及全链路敏感信息脱敏
+- **修复内容**：在 `environment.py` 与 `websocket.py` 强制校验无用户凭据/查询串/片段的干净 URL，在 `live` 模式下默认仅放行官方 Angel One SmartAPI 授信域名白名单并借助 `ipaddress` 拦截全部私网/回环/链路本地/保留/多播/IPv4-mapped IPv6 地址（仅显式 `allow_untrusted_host=True` 时允许受信测试代理）；在 `extract_tokens_from_redirect` 与 `bind_publisher_redirect` 增加 `expected_state` 的 `hmac.compare_digest` 常量时间校验并兼容 URL fragment；扩充 `redact_angelone_sensitive_data` 覆盖裸三段式 JWT、`mpin`/`pin`/`passphrase`/`api_secret`/`auth_token`/`access_token` 及 `pan`/`boid`，并对 `AngelOneErrorTranslator.translate` 输出消息与上下文做递归脱敏。
+- **验收断言**：`live` 模式传入链路本地保留 IP、外部非授信域名或带用户凭据的 URL 均抛 `ContractError`；OAuth `state` 不匹配抛 `ContractError`；错误报文含裸 JWT / MPIN / PAN 时被完整脱敏为 `***REDACTED***`。
+
+### 2. `BHS-02`：顶层 `__init__.py` PEP 562 惰性导出与零导入期副作用
+- **修复内容**：将 `src/bt_api_angelone/__init__.py` 改造为 `TYPE_CHECKING` 静态导入 + PEP 562 `__getattr__` / `__dir__` 按需加载表。
+- **验收断言**：独立 Python 子进程执行 `import bt_api_angelone` 与 `import bt_api_angelone.manifest` 时，`sys.modules` 不加载 `bt_api_angelone.feeds.stock`、`bt_api_angelone.websocket`、`bt_api_angelone.live_route_driver`，且 `__all__` 全部符号均可按需解析并通过严格 `mypy`。
+
+### 3. `BHS-03`：直写层前置订单/价格/终态校验、`bool` 状态码加固与 `_order_id_by_tag` LRU 淘汰修复
+- **修复内容**：修正 `_validate_price_against_spec` 拒绝 `<= 0` 的 `price` 与 `stop_price`；在 `_send_place_order` 拒绝无正 `price` 的 `LIMIT`/`STOP_LIMIT`、带 `price` 的 `MARKET`/`STOP_MARKET`、未知 `OrderType` 枚举及非法 `disclosed_quantity`（`bool`、负数、`> shares_int`、F&O `NFO`/`BFO` 非零披露量）；在 `_send_amend_order`/`_send_cancel_order` 拦截已处终态的已追踪订单、校验 `new_quantity >= filled_quantity` 与 `max_qty`、`MCX+IOC`、禁止空标的撤单伪造 `"NSE:3045"`；在 `_record_tracked_order` 淘汰分支同步清理 `_order_id_by_tag`；在 `errors.py` 与 `direct_write_provider.py` 排除 `isinstance(..., bool)` 干扰并增强 HTTP 429/网关超时识别。
+- **验收断言**：`LIMIT` 单 `price=None`/`0`/`-10`、未知 `OrderType`、终态改撤单均在 `wire_attempts == 0` 前置返回 `DEFINITE_REJECT`；淘汰超限订单后 `_order_id_by_tag` 条目同步回收不泄漏。
+
+### 4. `BHS-04`：`AngelOneRequestData` 生命周期与锁加固、64 MiB 有界 `OpenAPIScripMaster` 下载、完整限频表与 REST 参数校验
+- **修复内容**：严格校验 `timeout_sec`（有限正数且非 `bool`）与 `max_read_retries`（`>= 0` 整数且非 `bool`）；为凭证读取与 `_trading_symbol_map` 全程加锁；支持 `with` / `async with`；`logout_session()` 在 `try/finally` 中确保清理本地会话令牌；`fetch_public_scrip_master` 采用流式分块读取并限制最大字节数（默认 64 MiB），统一转换 `httpx.HTTPError` 与 `JSONDecodeError`；补齐 `getProfile`（`3/s`）与 `10/s` 官方限频规则；收紧 `stock.py` 中 `make_order`（禁止未知 `order_type` 静默回退与小数股截断）、`place_order`/`modify_order`（拦截 `ROBO`/`BO`、`MCX+IOC`、负数价格、缺 `trigger_price` 止损单）、历史 K 线（拦截 `from_date > to_date` 与非法 `count`）及 GTT/eDIS 空白 ID 校验。
+- **验收断言**：超大 `OpenAPIScripMaster.json` 流式超限立即中断并抛 `ContractError`；`logout_session` 远端报错仍清空本地 JWT；`make_order` 传未知 `order_type` 或小数股、`get_candle_data` 传倒置时间窗均抛 `ContractError`。
+
+### 5. `BHS-05`：容器跨标的防污染、部分成交挂单状态映射、隔夜持仓均价假值修复与严格时间解析
+- **修复内容**：当传入 `target_symbol` / `target_token` 在多标的响应中未命中时，`extract_angelone_quote_row`、`extract_angelone_position_row` 与 `_extract_scrip_row` 严格返回空字典 `{}`（绝不回退 `rows[0]` 造成跨标的污染）并同时核对交易所分部；`AngelOneOrderData` 对 `"open"`/`"modified"` 且 `0 < filledshares < quantity` 映射为 `OrderStatus.PARTIAL`（`filledshares >= quantity > 0` 映射为 `OrderStatus.COMPLETED`）；`AngelOnePositionData` 补齐 `cfbuyqty`/`cfsellqty` 并新增非零数值辅助消除 `"0.0"` 字符串真值陷阱；`AngelOneTradeData` 兼容 `exchtime` 回退；`parse_epoch_seconds` 对无法解析的脏字符串返回 `None` 而非当前时间，并增加合法纪元时间戳范围保护。
+- **验收断言**：批量行情缺失请求标的绝不返回首行其他股票价格；部分成交 `"open"` 订单容器状态为 `OrderStatus.PARTIAL`；`totalbuyavgprice="0.0"` 且 `buyavgprice="566.0"` 时均价精确为 `566.0`。
+
+### 6. `BHS-06`：WebSocket `4 MiB` 帧限额、规范化主题退订、`AngelOneOrderStream` 完整端口契约与去重安全
+- **修复内容**：为 `AngelOneMarketStream` 与 `AngelOneOrderStream` 增加 `4 MiB` 单帧上限并将非法 JSON/UTF-8 统一封装为 `MalformedPayloadError`；`AngelOneMarketStream` 按规范化 `(mode, exchange, token)` 生成重连订阅帧（彻底消除别名退订后的幽灵重订）、支持可配置/可更新 `session_generation` 并在 `seq_num <= 0` 时附加单调帧序号防同毫秒去重吞没；为 `AngelOneOrderStream` 补齐 `unsubscribe()`、`mark_reconciled()`、`recovery_required`、`register_trading_symbol()`、严格 `poll_events()` 参数校验，并移除未知标的伪造 `"NSE:3045"` 的回退。
+- **验收断言**：`>4 MiB` 帧或损坏 JSON 抛 `MalformedPayloadError`；订阅 `"NSE:3045"` 后退订 `"quote:NSE:3045"` 清空订阅集；`AngelOneOrderStream` 完整支持 `unsubscribe`、`mark_reconciled` 与未知标的隔离。
+
+### 7. `BHS-07`：`local_paper` 原子保证金锁、跨标的改撤隔离、改单与止损穿盘撮合、空头保证金门禁与有界账本
+- **修复内容**：`_paper_place_order` 补齐 `FOK` 拒绝、`LIMIT`/`STOP_LIMIT` 正 `price` 校验、`STOP_LIMIT`/`STOP_MARKET` 正且对齐 `tick_size` 的 `stop_price` 校验、`MARKET` 禁传 `price` 校验及无种子行情时按参考 BBO 撮合；修复 `_paper_amend_order` 为原子差额保证金校验（失败绝不丢失原单锁），校验 `request.symbol`、数量步长、`>= filled_quantity`、`max_qty`、禁止改市价单，并在改价穿盘时立即撮合；`_paper_cancel_order` 校验 `request.symbol`；为空头净开仓部分增加保证金占用与平空盈亏/保证金结算，避免裸卖空无限印钞；支持静止 `STOP_LIMIT`/`STOP_MARKET` 触发；将终态订单与历史成交限制在 `16_384` 有界容量内。
+- **验收断言**：买单改单因余额不足被拒后原挂单锁定保证金分毫不差；跨标的改撤单返回拒单；改价穿过卖一价立即成交；裸卖空超可用保证金被 `INSUFFICIENT_MARGIN` 拦截，平空盈利正确结算至现金；止损单在行情触及 `stop_price` 时准确触发。
+
+### 8. `BHS-08`：`AngelOneLiveRouteDriver` 全方法关闭围栏、禁伪造 `NSE:3045`、有界 `_bars` LRU 与线程安全会话端口
+- **修复内容**：为 `AngelOneLiveRouteDriver` 全部公共方法（`subscribe_symbols_batch`、`seed_*`、`load_scrip_master_specs`、`export_hot_state`、`raw_target`）补齐 `_ensure_open()`；将 `_bars` 升级为 `OrderedDict` LRU（上限 `512`）；移除 `fetch_open_orders` 中缺失 `symboltoken` 默认伪造 `"3045"` 的隐患，改为优先通过 `tradingsymbol` 反查并在 `fetch_open_orders`/`fetch_fills` 自动注册 `(canon, tradingsymbol)`；为 `AngelOneAccountSessionAdapter` 增加 `threading.RLock` 与过期自动刷新回退能力。
+- **验收断言**：`driver.close()` 后调用任意 `seed_*` / `subscribe_*` / `raw_target` 均抛 `ContractError`；`_bars` 超过 512 键自动 LRU 淘汰；未知标的挂单绝不伪装成 `NSE:3045`。
+
+### 9. `BHS-09`：符号编解码股票系列后缀、测试宿主环境隔离与 GitHub Actions `ci.yml` / `release.yml` 供应链修复
+- **修复内容**：`AngelOneSymbolCodec.to_instrument_id` 支持 `-EQ`/`-BE`/`-BZ`/`-BL` 系列后缀词根匹配与前导零 token 归一化；在 `tests/conftest.py` 增加 `autouse` fixture 清理全部 `ANGELONE_*` 环境变量；重写 `.github/workflows/ci.yml`（覆盖 `main`/`master`/`dev`、Python 3.11 & 3.12、`permissions: contents: read`、`persist-credentials: false`、兼容 `bt_api_base>=1.0.0,<2.0.0`、`ruff check src tests`、`ruff format --check src tests`、`mypy src/bt_api_angelone tests`、`pytest -W error::ResourceWarning` 与 `python -m build`）及 `.github/workflows/release.yml`（单次构建 + `twine check dist/*` + 制品传递 + 最小作业级权限 + 标准 PyPI OIDC Trusted Publishing）。
+- **验收断言**：宿主注入脏 `ANGELONE_*` 环境变量不影响任何测试；`-BE` 系列股票与前导零 token 解析正确；工作流 YAML 语法与全套门禁 100% 通过。
