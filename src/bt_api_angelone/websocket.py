@@ -34,12 +34,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import ssl
 import struct
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -54,7 +55,7 @@ from bt_api_base.contracts.errors import (
 from bt_api_base.contracts.models import OrderBookSnapshot, TickerSnapshot
 from bt_api_base.contracts.ports import MarketStreamPort
 
-from bt_api_angelone.auth import build_websocket_headers, validate_no_control_chars
+from bt_api_angelone.auth import build_websocket_headers, clean_no_control_chars
 from bt_api_angelone.containers import AngelOneOrderBookData, AngelOneTickerData
 from bt_api_angelone.direct_write_provider import project_angelone_order_snapshot
 from bt_api_angelone.environment import (
@@ -81,6 +82,7 @@ WS_ACTION_UNSUBSCRIBE = 0
 MAX_WS_SESSION_QUOTA = 1000
 MAX_WS_DEPTH20_QUOTA = 50
 MAX_WS_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB defensive anti-DoS frame cap
+MAX_WS_TIMESTAMP_MS = 253_402_300_799_000  # 9999-12-31T23:59:59Z upper epoch millisecond bound
 
 _MODE_TO_CANONICAL_CHANNEL: dict[int, str] = {
     WS_MODE_LTP: "ltp",
@@ -259,11 +261,24 @@ def re_alnum_10(raw_id: str) -> str:
     return (cleaned[:10] if cleaned else "ao00000001").ljust(10, "0")[:10]
 
 
+def _ws_timestamp_ms_to_utc(ts_ms: int) -> datetime:
+    if ts_ms < 0 or ts_ms > MAX_WS_TIMESTAMP_MS:
+        raise MalformedPayloadError(f"[ANGELONE] Out-of-range WS 2.0 exchange_timestamp_ms={ts_ms}")
+    if ts_ms == 0:
+        return datetime.now(UTC)
+    try:
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise MalformedPayloadError(
+            f"[ANGELONE] Invalid WS 2.0 exchange_timestamp_ms={ts_ms}: {exc}"
+        ) from exc
+
+
 def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dict[str, Any] | None:
     """Decode an official Angel One WebSocket Streaming 2.0 Little-Endian binary frame.
 
     Returns `None` for 1–2 byte binary heartbeat/control frames (e.g. `b'\\x00'`).
-    Raises `ContractError` on truncated/corrupt market packets.
+    Raises `ContractError` / `MalformedPayloadError` on truncated or corrupt market packets.
     """
     _enforce_ws_frame_size(binary_data)
     buf = bytes(binary_data)
@@ -271,27 +286,38 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
     if n == 0 or n <= 2:
         return None
     if n < 51:
-        raise ContractError(
+        raise MalformedPayloadError(
             f"[ANGELONE] Truncated WebSocket 2.0 binary packet: expected >= 51 bytes, got {n}"
         )
 
     sub_mode, exch_type = struct.unpack_from("<BB", buf, 0)
     raw_tok_bytes = buf[2:27].split(b"\x00", 1)[0]
     try:
-        token = raw_tok_bytes.decode("utf-8").strip()
+        raw_tok_text = raw_tok_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ContractError("[ANGELONE] Invalid UTF-8 token bytes in WS 2.0 packet") from exc
+        raise MalformedPayloadError(
+            "[ANGELONE] Invalid UTF-8 token bytes in WS 2.0 packet"
+        ) from exc
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_tok_text):
+        raise MalformedPayloadError("[ANGELONE] Control character in WS 2.0 token bytes")
+    token = raw_tok_text.strip()
     if not token:
-        raise ContractError("[ANGELONE] Empty symbol token in WS 2.0 packet")
+        raise MalformedPayloadError("[ANGELONE] Empty symbol token in WS 2.0 packet")
 
     seq_num, exch_ts_ms = struct.unpack_from("<qq", buf, 27)
+    if seq_num < 0:
+        raise MalformedPayloadError(f"[ANGELONE] Negative WS 2.0 sequence_number={seq_num}")
+    if exch_ts_ms < 0 or exch_ts_ms > MAX_WS_TIMESTAMP_MS:
+        raise MalformedPayloadError(
+            f"[ANGELONE] Out-of-range WS 2.0 exchange_timestamp={exch_ts_ms}"
+        )
     exch_code = WS_TYPE_TO_EXCHANGE.get(exch_type)
     if exch_code is None:
-        raise ContractError(f"[ANGELONE] Unknown WS 2.0 exchange_type={exch_type}")
+        raise MalformedPayloadError(f"[ANGELONE] Unknown WS 2.0 exchange_type={exch_type}")
 
     if sub_mode == WS_MODE_DEPTH_20:
         if n < 443:
-            raise ContractError(
+            raise MalformedPayloadError(
                 f"[ANGELONE] Truncated WS 2.0 Mode 4 (DEPTH_20) packet: expected >= 443B, got {n}"
             )
         buys_20: list[dict[str, int]] = []
@@ -301,6 +327,10 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
             s_off = 243 + i * 10
             b_qty, b_px, b_ord = struct.unpack_from("<iih", buf, b_off)
             s_qty, s_px, s_ord = struct.unpack_from("<iih", buf, s_off)
+            if min(b_qty, b_px, b_ord, s_qty, s_px, s_ord) < 0:
+                raise MalformedPayloadError(
+                    "[ANGELONE] Negative price/quantity/orders in WS 2.0 Mode 4 DEPTH_20 packet"
+                )
             buys_20.append({"quantity": b_qty, "price": b_px, "num_of_orders": b_ord})
             sells_20.append({"quantity": s_qty, "price": s_px, "num_of_orders": s_ord})
         return {
@@ -317,9 +347,11 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
         }
 
     if sub_mode not in {WS_MODE_LTP, WS_MODE_QUOTE, WS_MODE_SNAP_QUOTE}:
-        raise ContractError(f"[ANGELONE] Unknown WS 2.0 subscription_mode={sub_mode}")
+        raise MalformedPayloadError(f"[ANGELONE] Unknown WS 2.0 subscription_mode={sub_mode}")
 
     (ltp_raw,) = struct.unpack_from("<q", buf, 43)
+    if ltp_raw < 0:
+        raise MalformedPayloadError(f"[ANGELONE] Negative WS 2.0 last_traded_price={ltp_raw}")
     mode_names = {1: "LTP", 2: "QUOTE", 3: "SNAP_QUOTE"}
     parsed: dict[str, Any] = {
         "subscription_mode": sub_mode,
@@ -334,7 +366,7 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
 
     if sub_mode in {WS_MODE_QUOTE, WS_MODE_SNAP_QUOTE}:
         if n < 123:
-            raise ContractError(
+            raise MalformedPayloadError(
                 f"[ANGELONE] Truncated WS 2.0 Mode {sub_mode} packet: expected >= 123B, got {n}"
             )
         (
@@ -348,6 +380,19 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
             low_px,
             close_px,
         ) = struct.unpack_from("<qqqddqqqq", buf, 51)
+        if (
+            not math.isfinite(tot_buy)
+            or not math.isfinite(tot_sell)
+            or tot_buy < 0.0
+            or tot_sell < 0.0
+        ):
+            raise MalformedPayloadError(
+                "[ANGELONE] Non-finite or negative total_buy/sell_quantity in WS 2.0 QUOTE packet"
+            )
+        if min(ltq, avg_px, vol_day, open_px, high_px, low_px, close_px) < 0:
+            raise MalformedPayloadError(
+                "[ANGELONE] Negative OHLC/volume field in WS 2.0 QUOTE packet"
+            )
         parsed.update(
             {
                 "last_traded_quantity": ltq,
@@ -364,10 +409,14 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
 
     if sub_mode == WS_MODE_SNAP_QUOTE:
         if n < 379:
-            raise ContractError(
+            raise MalformedPayloadError(
                 f"[ANGELONE] Truncated WS 2.0 Mode 3 (SNAP_QUOTE) packet: expected >= 379B, got {n}"
             )
         last_trade_ts, open_int, _oi_chg_dummy = struct.unpack_from("<qqq", buf, 123)
+        if last_trade_ts < 0 or last_trade_ts > MAX_WS_TIMESTAMP_MS or open_int < 0:
+            raise MalformedPayloadError(
+                "[ANGELONE] Invalid last_traded_timestamp or negative OI in WS 2.0 SNAP_QUOTE"
+            )
         best_5_buys: list[dict[str, int]] = []
         best_5_sells: list[dict[str, int]] = []
         # Official Section-2 Best Five Data: 10 packets * 20 bytes at [147:347],
@@ -375,6 +424,10 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
         for i in range(10):
             p_off = 147 + i * 20
             flag, qty, px, num_orders = struct.unpack_from("<HqqH", buf, p_off)
+            if flag not in {0, 1} or qty < 0 or px < 0:
+                raise MalformedPayloadError(
+                    "[ANGELONE] Invalid flag or negative level in WS 2.0 SNAP_QUOTE Best-5 packet"
+                )
             entry = {
                 "flag": flag,
                 "quantity": qty,
@@ -386,6 +439,10 @@ def decode_ws2_binary_packet(binary_data: bytes | bytearray | memoryview) -> dic
             else:
                 best_5_sells.append(entry)
         upper_ck, lower_ck, high_52w, low_52w = struct.unpack_from("<qqqq", buf, 347)
+        if min(upper_ck, lower_ck, high_52w, low_52w) < 0:
+            raise MalformedPayloadError(
+                "[ANGELONE] Negative circuit/52-week bound in WS 2.0 SNAP_QUOTE packet"
+            )
         parsed.update(
             {
                 "last_traded_timestamp": last_trade_ts,
@@ -781,7 +838,7 @@ class AngelOneMarketStream(MarketStreamPort):
 
         canon = f"{decoded['exchange']}:{decoded['token']}"
         ts_ms = int(decoded.get("exchange_timestamp") or 0)
-        obs_utc = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC) if ts_ms > 0 else datetime.now(UTC)
+        obs_utc = _ws_timestamp_ms_to_utc(ts_ms)
         mode = int(decoded["subscription_mode"])
         seq_num = int(decoded.get("sequence_number") or 0)
         with self._lock:
@@ -954,6 +1011,7 @@ class AngelOneOrderStream(MarketStreamPort):
         self._binding = credential_binding
         self._session_generation = _validate_session_generation(session_generation)
         self._max_buffer_size = max(16, int(max_buffer_size))
+        self._max_seen_dedup_keys = max(512, self._max_buffer_size)
         self._connect_network = connect_network
         self._on_send = on_send
         self._codec = AngelOneSymbolCodec("STK")
@@ -970,6 +1028,7 @@ class AngelOneOrderStream(MarketStreamPort):
         self._last_polled_seq = 0
         self._topics: set[str] = set()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._max_buffer_size)
+        self._seen_dedup_keys: OrderedDict[str, None] = OrderedDict()
         self._ws_conn: Any = None
         self._ws_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -1011,9 +1070,7 @@ class AngelOneOrderStream(MarketStreamPort):
 
     def register_trading_symbol(self, canonical_symbol: str, trading_symbol: str) -> None:
         exch, tok = parse_angelone_symbol(canonical_symbol)
-        clean_tsym = validate_no_control_chars(
-            str(trading_symbol or "").strip(), field_name="tradingsymbol"
-        )
+        clean_tsym = clean_no_control_chars(trading_symbol, field_name="tradingsymbol")
         if clean_tsym:
             with self._lock:
                 self._reverse_tsym[f"{exch}:{clean_tsym}".upper()] = f"{exch}:{tok}"
@@ -1027,6 +1084,7 @@ class AngelOneOrderStream(MarketStreamPort):
                 self._connected_ack = False
                 self._recovery_required = False
                 self._events.clear()
+                self._seen_dedup_keys.clear()
                 self._stop_event.clear()
                 self._started = True
             if self._connect_network and (
@@ -1066,7 +1124,7 @@ class AngelOneOrderStream(MarketStreamPort):
         accepted: list[str] = []
         with self._lock:
             for raw in topics:
-                norm = str(raw or "").strip().lower()
+                norm = clean_no_control_chars(raw, field_name="topic").lower()
                 if not norm:
                     continue
                 if norm not in allowed:
@@ -1082,7 +1140,7 @@ class AngelOneOrderStream(MarketStreamPort):
         removed: list[str] = []
         with self._lock:
             for raw in topics:
-                norm = str(raw or "").strip().lower()
+                norm = clean_no_control_chars(raw, field_name="topic").lower()
                 if not norm:
                     continue
                 if norm not in allowed:
@@ -1190,6 +1248,13 @@ class AngelOneOrderStream(MarketStreamPort):
             f"{snap.filled_quantity}:{snap.price}"
         )
         with self._lock:
+            if dedup in self._seen_dedup_keys:
+                self._seen_dedup_keys.move_to_end(dedup)
+                return None
+            self._seen_dedup_keys[dedup] = None
+            while len(self._seen_dedup_keys) > self._max_seen_dedup_keys:
+                self._seen_dedup_keys.popitem(last=False)
+
             if self._events.maxlen is not None and len(self._events) >= self._events.maxlen:
                 oldest = self._events[0]
                 if oldest.sequence > self._last_polled_seq:
@@ -1205,7 +1270,7 @@ class AngelOneOrderStream(MarketStreamPort):
                 dedup_key=dedup,
                 payload=snap,
                 coalesceable=False,
-                occurred_at_utc=datetime.now(UTC),
+                occurred_at_utc=snap.updated_at_utc,
             )
             self._events.append(env)
             return env
