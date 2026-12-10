@@ -1,4 +1,4 @@
-"""Strict environment separation for Angel One SmartAPI (`ANGELONE___STK`).
+"""Strict environment separation & host allowlist for Angel One SmartAPI (`ANGELONE___STK`).
 
 Grounded in official Angel One SmartAPI Documentation (`https://smartapi.angelbroking.com/docs`)
 and official `smartapi-python` SDK (`https://github.com/angel-one/smartapi-python`):
@@ -18,7 +18,7 @@ and official `smartapi-python` SDK (`https://github.com/angel-one/smartapi-pytho
    - `paper` is strictly isolated from live Angel One hosts (`apiconnect.angelone.in`,
      `apiconnect-v2.angelone.in`, `apiconnect.angelbroking.com`, `smartapisocket.angelone.in`,
      `tns.angelone.in`). Network mock URLs in `paper` mode are permitted ONLY against local mock
-     hosts (`localhost`, `127.0.0.1`, `mock.angelone.local`, `test.angelone.local`).
+     hosts (`localhost`, `127.0.0.1`, `::1`, `mock.angelone.local`, `test.angelone.local`).
 3. `sandbox` / `testnet` / `uat`:
    - Unavailable on Angel One SmartAPI; rejected fail-closed with `ContractError` so callers never
      mistake live endpoints or local simulation for a broker-hosted sandbox.
@@ -26,6 +26,7 @@ and official `smartapi-python` SDK (`https://github.com/angel-one/smartapi-pytho
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
@@ -71,6 +72,7 @@ _LOCAL_MOCK_HOSTS: frozenset[str] = frozenset(
     {
         "localhost",
         "127.0.0.1",
+        "::1",
         "mock.angelone.local",
         "test.angelone.local",
     }
@@ -103,6 +105,7 @@ __all__ = [
     "parse_angelone_environment",
     "resolve_endpoint_profile",
     "validate_environment_url",
+    "validate_wss_endpoint_url",
 ]
 
 
@@ -125,6 +128,25 @@ class AngelOneEndpointProfile:
     @property
     def is_paper(self) -> bool:
         return self.environment == "paper"
+
+
+def _is_forbidden_non_public_ip(host: str) -> bool:
+    """Return True if `host` is a private, link-local, loopback, multicast, or reserved IP."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    effective = (
+        addr.ipv4_mapped if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped else addr
+    )
+    return bool(
+        effective.is_private
+        or effective.is_loopback
+        or effective.is_link_local
+        or effective.is_multicast
+        or effective.is_reserved
+        or effective.is_unspecified
+    )
 
 
 def parse_angelone_environment(
@@ -174,8 +196,9 @@ def validate_environment_url(
     url: str,
     *,
     label: str = "rest_base_url",
+    allow_untrusted_host: bool = False,
 ) -> str:
-    """Ensure a configured URL matches `environment` without cross-wiring `paper` to live hosts."""
+    """Ensure a configured URL matches `environment`, blocking SSRF and credential exfiltration."""
     cleaned = str(url or "").strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[ANGELONE] {label} must not be empty")
@@ -187,19 +210,70 @@ def validate_environment_url(
     host = (parsed.hostname or "").lower()
     if scheme not in {"https", "wss", "http", "ws"} or not host:
         raise ContractError(f"[ANGELONE] Invalid {label} URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[ANGELONE] Embedded userinfo is forbidden in {label}")
+    if parsed.query or parsed.fragment:
+        raise ContractError(f"[ANGELONE] Query string or fragment is forbidden in {label}")
     if scheme in {"http", "ws"} and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(
             f"[ANGELONE] Non-TLS {label} {url!r} is forbidden outside local test hosts"
         )
-    if environment == "paper" and host in _LIVE_HOSTS:
+    if environment == "paper":
+        if host in _LIVE_HOSTS:
+            raise ContractError(
+                f"[ANGELONE] Environment 'paper' is forbidden from targeting live host {host!r}"
+            )
+        if host not in _LOCAL_MOCK_HOSTS:
+            raise ContractError(
+                f"[ANGELONE] Environment 'paper' only allows local mock hosts "
+                f"{sorted(_LOCAL_MOCK_HOSTS)}, got {host!r}"
+            )
+        return cleaned
+
+    # environment == "live": block private/link-local/reserved IPs & untrusted domains by default
+    if host not in _LOCAL_MOCK_HOSTS and _is_forbidden_non_public_ip(host):
         raise ContractError(
-            f"[ANGELONE] Environment 'paper' is forbidden from targeting live host {host!r}"
+            f"[ANGELONE] Private, link-local, or reserved IP host {host!r} is forbidden in {label}"
         )
-    if environment == "paper" and host not in _LOCAL_MOCK_HOSTS:
+    if not allow_untrusted_host and host not in _LIVE_HOSTS and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(
-            f"[ANGELONE] Environment 'paper' only allows local mock hosts "
-            f"{sorted(_LOCAL_MOCK_HOSTS)}, got {host!r}"
+            f"[ANGELONE] Untrusted host {host!r} is forbidden in {label} "
+            "(pass allow_untrusted_host=True only for trusted proxy testing)"
         )
+    return cleaned
+
+
+def validate_wss_endpoint_url(
+    url: str,
+    *,
+    label: str = "wss_url",
+    allow_untrusted_host: bool = False,
+) -> str:
+    """Validate a WebSocket URL (`wss://` trusted hosts, `ws://` local mock hosts only)."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ContractError(f"[ANGELONE] {label} must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ContractError(f"[ANGELONE] {label} contains illegal control characters")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"wss", "ws"} or not host:
+        raise ContractError(f"[ANGELONE] Invalid WebSocket URL {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[ANGELONE] Embedded userinfo is forbidden in {label}")
+    if parsed.query or parsed.fragment:
+        raise ContractError(f"[ANGELONE] Query string or fragment is forbidden in {label}")
+    if scheme == "ws" and host not in _LOCAL_MOCK_HOSTS:
+        raise ContractError(
+            f"[ANGELONE] Non-TLS ws:// URL is forbidden outside local test hosts: {url!r}"
+        )
+    if host not in _LOCAL_MOCK_HOSTS and _is_forbidden_non_public_ip(host):
+        raise ContractError(
+            f"[ANGELONE] Private, link-local, or reserved IP host {host!r} is forbidden in {label}"
+        )
+    if not allow_untrusted_host and host not in _LIVE_HOSTS and host not in _LOCAL_MOCK_HOSTS:
+        raise ContractError(f"[ANGELONE] Untrusted WebSocket host {host!r} is forbidden in {label}")
     return cleaned
 
 
@@ -211,6 +285,7 @@ def resolve_endpoint_profile(
     custom_market_ws_url: str | None = None,
     custom_order_ws_url: str | None = None,
     custom_scrip_master_url: str | None = None,
+    allow_untrusted_host: bool = False,
 ) -> AngelOneEndpointProfile:
     """Resolve and validate the complete SmartAPI URL set for `environment`."""
     if environment == "live":
@@ -227,27 +302,56 @@ def resolve_endpoint_profile(
         scrip_url = PAPER_MOCK_SCRIP_MASTER_URL
 
     if custom_rest_url is not None and custom_rest_url.strip():
-        rest_url = validate_environment_url(environment, custom_rest_url, label="custom_rest_url")
+        rest_url = validate_environment_url(
+            environment,
+            custom_rest_url,
+            label="custom_rest_url",
+            allow_untrusted_host=allow_untrusted_host,
+        )
     else:
-        rest_url = validate_environment_url(environment, rest_url, label="rest_base_url")
+        rest_url = validate_environment_url(
+            environment,
+            rest_url,
+            label="rest_base_url",
+            allow_untrusted_host=allow_untrusted_host,
+        )
 
     if custom_market_ws_url is not None and custom_market_ws_url.strip():
         market_ws = validate_environment_url(
-            environment, custom_market_ws_url, label="custom_market_ws_url"
+            environment,
+            custom_market_ws_url,
+            label="custom_market_ws_url",
+            allow_untrusted_host=allow_untrusted_host,
         )
     else:
-        market_ws = validate_environment_url(environment, market_ws, label="market_ws_url")
+        market_ws = validate_environment_url(
+            environment,
+            market_ws,
+            label="market_ws_url",
+            allow_untrusted_host=allow_untrusted_host,
+        )
 
     if custom_order_ws_url is not None and custom_order_ws_url.strip():
         order_ws = validate_environment_url(
-            environment, custom_order_ws_url, label="custom_order_ws_url"
+            environment,
+            custom_order_ws_url,
+            label="custom_order_ws_url",
+            allow_untrusted_host=allow_untrusted_host,
         )
     else:
-        order_ws = validate_environment_url(environment, order_ws, label="order_ws_url")
+        order_ws = validate_environment_url(
+            environment,
+            order_ws,
+            label="order_ws_url",
+            allow_untrusted_host=allow_untrusted_host,
+        )
 
     if custom_scrip_master_url is not None and custom_scrip_master_url.strip():
         scrip_url = validate_environment_url(
-            environment, custom_scrip_master_url, label="custom_scrip_master_url"
+            environment,
+            custom_scrip_master_url,
+            label="custom_scrip_master_url",
+            allow_untrusted_host=allow_untrusted_host,
         )
 
     return AngelOneEndpointProfile(

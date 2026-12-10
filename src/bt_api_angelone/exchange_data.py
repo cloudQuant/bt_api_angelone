@@ -129,6 +129,7 @@ class AngelOneExchangeData(ExchangeData):
         custom_market_ws_url: str | None = None,
         custom_order_ws_url: str | None = None,
         custom_scrip_master_url: str | None = None,
+        allow_untrusted_host: bool = False,
     ) -> None:
         super().__init__()
         self.exchange_name = "ANGELONE"
@@ -145,6 +146,7 @@ class AngelOneExchangeData(ExchangeData):
             custom_market_ws_url=custom_market_ws_url,
             custom_order_ws_url=custom_order_ws_url,
             custom_scrip_master_url=custom_scrip_master_url,
+            allow_untrusted_host=allow_untrusted_host,
         )
         self.rest_url = self.profile.rest_base_url
         self.publisher_login_url = self.profile.publisher_login_url
@@ -194,6 +196,7 @@ class AngelOneExchangeDataStock(AngelOneExchangeData):
         custom_market_ws_url: str | None = None,
         custom_order_ws_url: str | None = None,
         custom_scrip_master_url: str | None = None,
+        allow_untrusted_host: bool = False,
     ) -> None:
         super().__init__(
             asset_type="STK",
@@ -204,4 +207,5 @@ class AngelOneExchangeDataStock(AngelOneExchangeData):
             custom_market_ws_url=custom_market_ws_url,
             custom_order_ws_url=custom_order_ws_url,
             custom_scrip_master_url=custom_scrip_master_url,
+            allow_untrusted_host=allow_untrusted_host,
         )

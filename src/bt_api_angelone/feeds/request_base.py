@@ -174,6 +174,7 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         ) or working_kwargs.pop("custom_ws_url", None)
         custom_order_ws_url = working_kwargs.pop("custom_order_ws_url", None)
         custom_scrip_master_url = working_kwargs.pop("custom_scrip_master_url", None)
+        allow_untrusted_host = bool(working_kwargs.pop("allow_untrusted_host", False))
         allow_env_credentials = bool(working_kwargs.pop("allow_env_credentials", False))
         device_meta = working_kwargs.pop("device_meta", None)
         sync_transport: httpx.BaseTransport | None = working_kwargs.pop("transport", None)
@@ -209,6 +210,7 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 custom_scrip_master_url=(
                     str(custom_scrip_master_url) if custom_scrip_master_url is not None else None
                 ),
+                allow_untrusted_host=allow_untrusted_host,
             )
             self._environment: AngelOneEnvironment = self._params.environment
             self.paper: bool = self._params.paper
@@ -534,9 +536,14 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             environment=self._environment,
         )
 
-    def bind_publisher_redirect(self, redirect_url: str) -> dict[str, str]:
+    def bind_publisher_redirect(
+        self,
+        redirect_url: str,
+        *,
+        expected_state: str | None = None,
+    ) -> dict[str, str]:
         """Extract `auth_token` & `feed_token` from redirect URL and bind into active session."""
-        tokens = extract_tokens_from_redirect(redirect_url)
+        tokens = extract_tokens_from_redirect(redirect_url, expected_state=expected_state)
         self._update_session_tokens(
             jwt_token=tokens.get("jwt_token"),
             refresh_token=tokens.get("refresh_token"),

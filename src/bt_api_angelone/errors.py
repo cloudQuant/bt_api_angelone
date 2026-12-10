@@ -49,10 +49,39 @@ __all__ = [
 
 _SECRET_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?i)(authorization|jwttoken|jwt_token|refreshtoken|refresh_token|feedtoken|feed_token|"
-        r"x-privatekey|x-api-key|x-feed-token|api_key|apikey|password|totp)"
+        r"(?i)(authorization|jwttoken|jwt_token|auth_token|access_token|refreshtoken|"
+        r"refresh_token|feedtoken|feed_token|x-privatekey|x-api-key|x-feed-token|"
+        r"api_key|apikey|api_secret|password|mpin|pin|passphrase|totp|pan|boid)"
         r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&]+)"
     ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
+)
+
+_SENSITIVE_MAP_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "jwttoken",
+        "jwt_token",
+        "auth_token",
+        "access_token",
+        "refreshtoken",
+        "refresh_token",
+        "feedtoken",
+        "feed_token",
+        "x-privatekey",
+        "x-api-key",
+        "x-feed-token",
+        "api_key",
+        "apikey",
+        "api_secret",
+        "password",
+        "mpin",
+        "pin",
+        "passphrase",
+        "totp",
+        "pan",
+        "boid",
+    }
 )
 
 # Official Angel One SmartAPI error code -> (UnifiedErrorCode | None, official description)
@@ -161,11 +190,29 @@ AUTH_ANGELONE_ERROR_CODES: frozenset[str] = frozenset(
 
 
 def redact_angelone_sensitive_data(text: str, binding: CredentialBinding | None = None) -> str:
-    """Scrub SmartAPI JWTs, refresh/feed tokens, API keys, passwords, and TOTPs from error text."""
+    """Scrub SmartAPI JWTs, refresh/feed tokens, API keys, MPINs, TOTPs, and PAN/BOID from text."""
     scrubbed = redact_sensitive_text(str(text), binding)
-    for pat in _SECRET_FIELD_PATTERNS:
-        scrubbed = pat.sub(r"\1\2***REDACTED***", scrubbed)
+    scrubbed = _SECRET_FIELD_PATTERNS[0].sub(r"\1\2***REDACTED***", scrubbed)
+    scrubbed = _SECRET_FIELD_PATTERNS[1].sub("***REDACTED***", scrubbed)
     return scrubbed
+
+
+def _redact_error_mapping(value: Any, binding: CredentialBinding | None = None) -> Any:
+    """Recursively scrub sensitive credentials and PII from error context mappings."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str.strip().lower() in _SENSITIVE_MAP_KEYS:
+                out[k_str] = "***REDACTED***"
+            else:
+                out[k_str] = _redact_error_mapping(v, binding)
+        return out
+    if isinstance(value, list | tuple):
+        return [_redact_error_mapping(item, binding) for item in value]
+    if isinstance(value, str):
+        return redact_angelone_sensitive_data(value, binding)
+    return value
 
 
 def _extract_error_code(payload: Mapping[str, Any]) -> str:
@@ -252,6 +299,8 @@ class AngelOneErrorTranslator(DeclarativeErrorTranslator):
         raw_code = _extract_error_code(raw_error)
         msg = _extract_error_message(raw_error)
         msg_lower = msg.lower()
+        safe_msg = redact_angelone_sensitive_data(msg)
+        safe_context = {"raw_response": _redact_error_mapping(dict(raw_error))}
 
         # Note: official docs show AB1007 used both for "Login Id or password is invalid" and
         # generic "AMX Error". Distinguish explicit credential failure cleanly!
@@ -262,22 +311,23 @@ class AngelOneErrorTranslator(DeclarativeErrorTranslator):
                 code=UnifiedErrorCode.INVALID_API_KEY,
                 category=ErrorCategory.AUTH,
                 venue=venue,
-                message=msg,
-                original_error=f"{raw_code}: {msg}",
-                context={"raw_response": dict(raw_error)},
+                message=safe_msg,
+                original_error=f"{raw_code}: {safe_msg}",
+                context=safe_context,
             )
 
         if raw_code and raw_code in cls.ERROR_MAP:
             unified_code, default_msg = cls.ERROR_MAP[raw_code]
             if unified_code is None:
                 return None
+            eff_msg = safe_msg or default_msg
             return UnifiedError(
                 code=unified_code,
                 category=cls._get_category(unified_code),
                 venue=venue,
-                message=msg or default_msg,
-                original_error=f"{raw_code}: {msg or default_msg}",
-                context={"raw_response": dict(raw_error)},
+                message=eff_msg,
+                original_error=f"{raw_code}: {eff_msg}",
+                context=safe_context,
             )
 
         if (
@@ -304,9 +354,13 @@ class AngelOneErrorTranslator(DeclarativeErrorTranslator):
             inferred = UnifiedErrorCode.MARKET_CLOSED
         else:
             http_status = raw_error.get("http_status")
-            if isinstance(http_status, int) and http_status in cls.HTTP_STATUS_MAP:
+            if (
+                not isinstance(http_status, bool)
+                and isinstance(http_status, int)
+                and http_status in cls.HTTP_STATUS_MAP
+            ):
                 inferred, default_http_msg = cls.HTTP_STATUS_MAP[http_status]
-                msg = msg or default_http_msg
+                safe_msg = safe_msg or default_http_msg
             else:
                 inferred = UnifiedErrorCode.API_ERROR
 
@@ -314,9 +368,9 @@ class AngelOneErrorTranslator(DeclarativeErrorTranslator):
             code=inferred,
             category=cls._get_category(inferred),
             venue=venue,
-            message=msg or "Angel One SmartAPI error",
-            original_error=f"{raw_code or 'ANGELONE_ERR'}: {msg}",
-            context={"raw_response": dict(raw_error)},
+            message=safe_msg or "Angel One SmartAPI error",
+            original_error=f"{raw_code or 'ANGELONE_ERR'}: {safe_msg}",
+            context=safe_context,
         )
 
 
@@ -362,12 +416,12 @@ def extract_angelone_error_from_exception(
     *,
     binding: CredentialBinding | None = None,
 ) -> AngelOneClassifiedError | None:
-    """Parse JSON body or HTTP 403 rate-limit text inside `RequestFailedError`."""
+    """Parse JSON body or HTTP 403/429 rate-limit text inside `RequestFailedError`."""
     raw_text = str(exc).strip()
     sc = getattr(exc, "status_code", None)
-    if sc == 403 and "exceeding rate limit" in raw_text.lower():
+    if (sc == 403 and "exceeding rate limit" in raw_text.lower()) or sc == 429:
         return AngelOneClassifiedError(
-            code="HTTP_403_RATE_LIMIT",
+            code=f"HTTP_{sc}_RATE_LIMIT",
             message=redact_angelone_sensitive_data(raw_text, binding),
             unified_code=UnifiedErrorCode.RATE_LIMIT_EXCEEDED,
             definite_reject=True,

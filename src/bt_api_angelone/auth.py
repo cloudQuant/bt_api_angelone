@@ -25,6 +25,7 @@ Grounded verbatim in official Angel One SmartAPI Documentation (`https://smartap
 
 from __future__ import annotations
 
+import hmac
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -229,13 +230,19 @@ def build_publisher_login_url(
     return f"{profile.publisher_login_url}?{urlencode(params)}"
 
 
-def extract_tokens_from_redirect(redirect_url: str) -> dict[str, str]:
-    """Extract `auth_token`, optional `feed_token`/`refresh_token`, and `state` from URL."""
+def extract_tokens_from_redirect(
+    redirect_url: str,
+    *,
+    expected_state: str | None = None,
+) -> dict[str, str]:
+    """Extract `auth_token`, optional `feed_token`/`refresh_token`, and verify OAuth `state`."""
     raw = str(redirect_url or "").strip()
     if not raw:
         raise ContractError("[ANGELONE] redirect_url must not be empty")
     parsed = urlparse(raw)
     qs = parse_qs(parsed.query)
+    if not qs and parsed.fragment:
+        qs = parse_qs(parsed.fragment)
     auth_candidates = qs.get("auth_token") or qs.get("jwtToken") or []
     auth_tok = normalize_bearer_token(auth_candidates[0]) if auth_candidates else ""
     if not auth_tok:
@@ -253,10 +260,26 @@ def extract_tokens_from_redirect(redirect_url: str) -> dict[str, str]:
             str(refresh_candidates[0]).strip(), field_name="refresh_token"
         )
     state_candidates = qs.get("state") or []
-    if state_candidates and str(state_candidates[0]).strip():
-        out["state"] = validate_no_control_chars(
-            str(state_candidates[0]).strip(), field_name="state"
+    returned_state = (
+        validate_no_control_chars(str(state_candidates[0]).strip(), field_name="state")
+        if (state_candidates and str(state_candidates[0]).strip())
+        else ""
+    )
+    if expected_state is not None:
+        clean_expected = validate_no_control_chars(
+            str(expected_state).strip(), field_name="expected_state"
         )
+        if (
+            not clean_expected
+            or not returned_state
+            or not hmac.compare_digest(
+                returned_state.encode("utf-8"),
+                clean_expected.encode("utf-8"),
+            )
+        ):
+            raise ContractError("[ANGELONE] OAuth redirect state mismatch or missing")
+    if returned_state:
+        out["state"] = returned_state
     return out
 
 

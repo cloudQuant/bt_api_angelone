@@ -43,7 +43,6 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlparse
 
 from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope
@@ -54,7 +53,11 @@ from bt_api_base.contracts.ports import MarketStreamPort
 from bt_api_angelone.auth import build_websocket_headers
 from bt_api_angelone.containers import AngelOneOrderBookData, AngelOneTickerData
 from bt_api_angelone.direct_write_provider import project_angelone_order_snapshot
-from bt_api_angelone.environment import LIVE_MARKET_WS_URL, LIVE_ORDER_WS_URL
+from bt_api_angelone.environment import (
+    LIVE_MARKET_WS_URL,
+    LIVE_ORDER_WS_URL,
+    validate_wss_endpoint_url,
+)
 from bt_api_angelone.symbol_codec import (
     EXCHANGE_TO_WS_TYPE,
     WS_TYPE_TO_EXCHANGE,
@@ -109,25 +112,12 @@ __all__ = [
 ]
 
 
-def _validate_wss_url(url: str) -> str:
-    clean = str(url or "").strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
-        raise ContractError("[ANGELONE] WebSocket URL contains illegal control characters")
-    parsed = urlparse(clean)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme not in {"wss", "ws"} or not host:
-        raise ContractError(f"[ANGELONE] Invalid WebSocket URL {url!r}")
-    if scheme == "ws" and host not in {
-        "localhost",
-        "127.0.0.1",
-        "mock.angelone.local",
-        "test.angelone.local",
-    }:
-        raise ContractError(
-            f"[ANGELONE] Non-TLS ws:// URL is forbidden outside local test hosts: {url!r}"
-        )
-    return clean
+def _validate_wss_url(url: str, *, allow_untrusted_host: bool = False) -> str:
+    return validate_wss_endpoint_url(
+        url,
+        label="wss_url",
+        allow_untrusted_host=allow_untrusted_host,
+    )
 
 
 def _build_tls_ssl_options() -> dict[str, Any]:
@@ -479,11 +469,15 @@ class AngelOneMarketStream(MarketStreamPort):
         heartbeat_interval_sec: float = 20.0,
         max_buffer_size: int = 4096,
         connect_network: bool = False,
+        allow_untrusted_host: bool = False,
         on_send: Callable[[str], None] | None = None,
     ) -> None:
         self.route = str(route or "ANGELONE___STK").strip().upper()
         self.account_id = account_id
-        self.wss_url = _validate_wss_url(wss_url or LIVE_MARKET_WS_URL)
+        self.wss_url = _validate_wss_url(
+            wss_url or LIVE_MARKET_WS_URL,
+            allow_untrusted_host=allow_untrusted_host,
+        )
         self._binding = credential_binding
         self._heartbeat_interval_sec = max(5.0, float(heartbeat_interval_sec))
         self._max_buffer_size = max(16, int(max_buffer_size))
@@ -871,11 +865,15 @@ class AngelOneOrderStream(MarketStreamPort):
         session_generation: int = 1,
         max_buffer_size: int = 4096,
         connect_network: bool = False,
+        allow_untrusted_host: bool = False,
         on_send: Callable[[str], None] | None = None,
     ) -> None:
         self.route = str(route or "ANGELONE___STK").strip().upper()
         self.account_id = account_id
-        self.wss_url = _validate_wss_url(wss_url or LIVE_ORDER_WS_URL)
+        self.wss_url = _validate_wss_url(
+            wss_url or LIVE_ORDER_WS_URL,
+            allow_untrusted_host=allow_untrusted_host,
+        )
         self._binding = credential_binding
         self._session_generation = session_generation
         self._max_buffer_size = max(16, int(max_buffer_size))
