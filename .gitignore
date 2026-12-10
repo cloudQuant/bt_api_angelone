@@ -12,3 +12,16 @@ build/
 venv/
 .coverage
 htmlcov/
+
+# Local secrets, session tokens, keys & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*secret*.json
+*tokens*.json
+!tests/golden/*.json
