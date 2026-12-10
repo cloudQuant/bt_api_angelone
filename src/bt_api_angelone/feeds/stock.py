@@ -21,10 +21,12 @@ Implements all 34 official Angel One SmartAPI endpoints with zero hardcoded/fake
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from bt_api_base.containers.requestdatas.request_data import RequestData
 from bt_api_base.contracts.errors import ContractError
@@ -56,6 +58,7 @@ from bt_api_angelone.symbol_codec import (
     parse_angelone_symbol,
 )
 
+IST_TZ = ZoneInfo("Asia/Kolkata")
 _UNIQUE_OID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VALID_QUOTE_MODES: frozenset[str] = frozenset({"LTP", "OHLC", "FULL"})
 _VALID_VARIETIES: frozenset[str] = frozenset({"NORMAL", "STOPLOSS", "AMO", "ROBO"})
@@ -66,6 +69,20 @@ _VALID_PRODUCT_TYPES: frozenset[str] = frozenset(
     {"DELIVERY", "CARRYFORWARD", "MARGIN", "INTRADAY", "BO"}
 )
 _VALID_DURATIONS: frozenset[str] = frozenset({"DAY", "IOC"})
+
+_MAKE_ORDER_TYPE_MAP: dict[str, str] = {
+    "limit": "LIMIT",
+    "market": "MARKET",
+    "stop": "STOPLOSS_LIMIT",
+    "stop-limit": "STOPLOSS_LIMIT",
+    "stop_limit": "STOPLOSS_LIMIT",
+    "stoploss-limit": "STOPLOSS_LIMIT",
+    "stoploss_limit": "STOPLOSS_LIMIT",
+    "stop-market": "STOPLOSS_MARKET",
+    "stop_market": "STOPLOSS_MARKET",
+    "stoploss-market": "STOPLOSS_MARKET",
+    "stoploss_market": "STOPLOSS_MARKET",
+}
 
 __all__ = [
     "AngelOneRequestDataStock",
@@ -79,6 +96,50 @@ def _validate_unique_order_id(unique_order_id: str) -> str:
     if not _UNIQUE_OID_RE.match(cleaned):
         raise ContractError(f"[ANGELONE] Invalid uniqueorderid path segment: {unique_order_id!r}")
     return cleaned
+
+
+def _require_non_bool_int(value: Any, *, field_name: str, min_value: int = 1) -> int:
+    if isinstance(value, bool):
+        raise ContractError(f"[ANGELONE] {field_name} must be an integer, got bool {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    else:
+        dec = to_decimal(value, "NaN")
+        if not dec.is_finite() or dec != dec.to_integral_value():
+            raise ContractError(
+                f"[ANGELONE] {field_name} must be an integral integer, got {value!r}"
+            )
+        parsed = int(dec)
+    if parsed < min_value:
+        raise ContractError(f"[ANGELONE] {field_name} must be >= {min_value}, got {parsed}")
+    return parsed
+
+
+def _require_non_bool_id(value: Any, *, field_name: str) -> str:
+    if isinstance(value, bool):
+        raise ContractError(f"[ANGELONE] {field_name} must not be a boolean, got {value!r}")
+    cleaned = validate_no_control_chars(
+        str(value if value is not None else "").strip(), field_name=field_name
+    )
+    if not cleaned:
+        raise ContractError(f"[ANGELONE] {field_name} must not be empty")
+    return cleaned
+
+
+def _parse_candle_bound_ist(raw_str: str) -> datetime | None:
+    text = raw_str.strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=IST_TZ)
+        except ValueError:
+            continue
+    try:
+        iso_dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if iso_dt.tzinfo is None:
+        return iso_dt.replace(tzinfo=IST_TZ)
+    return iso_dt.astimezone(IST_TZ)
 
 
 def _extract_data_rows(raw: Any) -> list[Mapping[str, Any]]:
@@ -95,6 +156,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
 
     def __init__(self, data_queue: Any = None, **kwargs: Any) -> None:
         super().__init__(data_queue, **kwargs)
+        self._tsym_lock = threading.RLock()
         self._trading_symbol_map: dict[str, str] = build_default_trading_symbols()
 
     def register_trading_symbol(self, canonical_symbol: str, trading_symbol: str) -> None:
@@ -104,7 +166,8 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             str(trading_symbol or "").strip(), field_name="tradingsymbol"
         )
         if clean_tsym:
-            self._trading_symbol_map[f"{exch}:{tok}"] = clean_tsym
+            with self._tsym_lock:
+                self._trading_symbol_map[f"{exch}:{tok}"] = clean_tsym
 
     def resolve_trading_symbol(
         self,
@@ -113,13 +176,14 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         explicit_trading_symbol: str | None = None,
     ) -> str:
         exch, tok = parse_angelone_symbol(canonical_symbol)
-        if explicit_trading_symbol is not None and str(explicit_trading_symbol).strip():
-            clean = validate_no_control_chars(
-                str(explicit_trading_symbol).strip(), field_name="tradingsymbol"
-            )
-            self._trading_symbol_map[f"{exch}:{tok}"] = clean
-            return clean
-        cached = self._trading_symbol_map.get(f"{exch}:{tok}")
+        with self._tsym_lock:
+            if explicit_trading_symbol is not None and str(explicit_trading_symbol).strip():
+                clean = validate_no_control_chars(
+                    str(explicit_trading_symbol).strip(), field_name="tradingsymbol"
+                )
+                self._trading_symbol_map[f"{exch}:{tok}"] = clean
+                return clean
+            cached = self._trading_symbol_map.get(f"{exch}:{tok}")
         if cached:
             return cached
         raise ContractError(
@@ -147,6 +211,8 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             for raw_exch, tok_seq in symbols.items():
                 exch = normalize_angelone_exchange(raw_exch)
                 for raw_tok in tok_seq:
+                    if isinstance(raw_tok, bool):
+                        raise ContractError(f"[ANGELONE] Invalid symbolToken {raw_tok!r}")
                     tok = str(raw_tok).strip()
                     if not tok.isdigit() or int(tok) <= 0:
                         raise ContractError(f"[ANGELONE] Invalid symbolToken {raw_tok!r}")
@@ -307,6 +373,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         from_date: str | datetime | None = None,
         to_date: str | datetime | None = None,
     ) -> tuple[str, dict[str, str]]:
+        clean_count = _require_non_bool_int(count, field_name="count", min_value=1)
         exch, tok = parse_angelone_symbol(symbol)
         canon = f"{exch}:{tok}"
         interval, bar_sec, max_days = resolve_angelone_candle_interval(period)
@@ -315,22 +382,42 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         if isinstance(to_date, datetime):
             to_str = format_angelone_candle_ist(to_date)
             end_ref = to_date if to_date.tzinfo else to_date.replace(tzinfo=UTC)
+            parsed_to_ist: datetime | None = end_ref.astimezone(IST_TZ)
         elif isinstance(to_date, str) and to_date.strip():
             to_str = validate_no_control_chars(to_date.strip(), field_name="todate")
-            end_ref = now_utc
-        else:
+            parsed_to_ist = _parse_candle_bound_ist(to_str)
+            end_ref = parsed_to_ist.astimezone(UTC) if parsed_to_ist is not None else now_utc
+        elif to_date is None or (isinstance(to_date, str) and not to_date.strip()):
             to_str = format_angelone_candle_ist(now_utc)
             end_ref = now_utc
+            parsed_to_ist = now_utc.astimezone(IST_TZ)
+        else:
+            raise ContractError(f"[ANGELONE] Invalid to_date parameter: {to_date!r}")
 
         if isinstance(from_date, datetime):
             from_str = format_angelone_candle_ist(from_date)
+            from_ref = from_date if from_date.tzinfo else from_date.replace(tzinfo=UTC)
+            parsed_from_ist: datetime | None = from_ref.astimezone(IST_TZ)
         elif isinstance(from_date, str) and from_date.strip():
             from_str = validate_no_control_chars(from_date.strip(), field_name="fromdate")
-        else:
-            needed_sec = max(bar_sec * max(int(count), 1) * 4, 86400 * 5)
+            parsed_from_ist = _parse_candle_bound_ist(from_str)
+        elif from_date is None or (isinstance(from_date, str) and not from_date.strip()):
+            needed_sec = max(bar_sec * max(clean_count, 1) * 4, 86400 * 5)
             span_days = min(max_days, max(1, int(needed_sec // 86400) + 1))
             start_dt = end_ref - timedelta(days=span_days)
             from_str = format_angelone_candle_ist(start_dt)
+            parsed_from_ist = start_dt.astimezone(IST_TZ)
+        else:
+            raise ContractError(f"[ANGELONE] Invalid from_date parameter: {from_date!r}")
+
+        if (
+            parsed_from_ist is not None
+            and parsed_to_ist is not None
+            and parsed_from_ist > parsed_to_ist
+        ):
+            raise ContractError(
+                f"[ANGELONE] Historical fromdate ({from_str}) must not be after todate ({to_str})"
+            )
 
         return canon, {
             "exchange": exch,
@@ -472,6 +559,10 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             raise ContractError(
                 f"[ANGELONE] variety must be in {allowed_vars} (AB1008), got {variety!r}"
             )
+        if norm_var == "ROBO":
+            raise ContractError(
+                "[ANGELONE] ROBO bracket variety is blocked by Angel One SmartAPI (AB2002)"
+            )
         norm_otype = str(order_type or "LIMIT").strip().upper()
         if norm_otype not in _VALID_ORDER_TYPES:
             raise ContractError(
@@ -483,6 +574,10 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             raise ContractError(
                 f"[ANGELONE] producttype must be in {allowed_prods} (AB1012), got {product_type!r}"
             )
+        if norm_prod == "BO":
+            raise ContractError(
+                "[ANGELONE] BO bracket producttype is blocked by Angel One SmartAPI (AB2002)"
+            )
         norm_dur = str(duration or "DAY").strip().upper()
         if norm_dur not in _VALID_DURATIONS:
             raise ContractError(
@@ -492,8 +587,50 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             raise ContractError(
                 "[ANGELONE] Official SmartAPI prohibits IOC orders for MCX commodities segment"
             )
-        if int(quantity) <= 0:
-            raise ContractError(f"[ANGELONE] quantity must be a positive integer, got {quantity!r}")
+
+        qty_int = _require_non_bool_int(quantity, field_name="quantity", min_value=1)
+        disc_int = _require_non_bool_int(
+            disclosed_quantity, field_name="disclosed_quantity", min_value=0
+        )
+        if disc_int > qty_int:
+            raise ContractError(
+                f"[ANGELONE] disclosed_quantity ({disc_int}) must not exceed quantity ({qty_int})"
+            )
+        if disc_int > 0 and exch in {"NFO", "BFO"}:
+            raise ContractError(
+                f"[ANGELONE] disclosed_quantity is not permitted on {exch} F&O derivatives"
+            )
+
+        if isinstance(price, bool) or isinstance(trigger_price, bool):
+            raise ContractError("[ANGELONE] price and trigger_price must not be booleans")
+        price_dec = to_decimal(price, "NaN")
+        trig_dec = to_decimal(trigger_price, "NaN")
+        sq_dec = to_decimal(squareoff, "NaN")
+        sl_dec = to_decimal(stoploss, "NaN")
+        if (
+            not price_dec.is_finite()
+            or not trig_dec.is_finite()
+            or not sq_dec.is_finite()
+            or not sl_dec.is_finite()
+        ):
+            raise ContractError("[ANGELONE] Order price parameters must be finite numbers")
+        if price_dec < Decimal("0") or trig_dec < Decimal("0"):
+            raise ContractError("[ANGELONE] price and trigger_price must be non-negative")
+        if sq_dec < Decimal("0") or sl_dec < Decimal("0"):
+            raise ContractError("[ANGELONE] squareoff and stoploss must be non-negative")
+
+        if norm_otype in {"LIMIT", "STOPLOSS_LIMIT"} and price_dec <= Decimal("0"):
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} order requires a positive price, got {price_dec}"
+            )
+        if norm_otype in {"MARKET", "STOPLOSS_MARKET"} and price_dec != Decimal("0"):
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} order must have price == 0, got {price_dec}"
+            )
+        if norm_otype in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"} and trig_dec <= Decimal("0"):
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} order requires a positive trigger_price, got {trig_dec}"
+            )
 
         clean_tag = validate_no_control_chars(str(order_tag or "").strip(), field_name="ordertag")
         if len(clean_tag) > ANGELONE_MAX_ORDERTAG_LEN:
@@ -510,20 +647,24 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "ordertype": norm_otype,
             "producttype": norm_prod,
             "duration": norm_dur,
-            "price": str(to_decimal(price, "0")),
-            "squareoff": str(to_decimal(squareoff, "0")),
-            "stoploss": str(to_decimal(stoploss, "0")),
-            "quantity": str(int(quantity)),
-            "disclosedquantity": str(max(0, int(disclosed_quantity))),
+            "price": str(price_dec),
+            "squareoff": str(sq_dec),
+            "stoploss": str(sl_dec),
+            "quantity": str(qty_int),
+            "disclosedquantity": str(disc_int),
             "scripconsent": validate_no_control_chars(
                 str(scrip_consent or "yes").strip(), field_name="scripconsent"
             ),
         }
-        trig_dec = to_decimal(trigger_price, "0")
         if trig_dec > Decimal("0") or norm_otype in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
             body["triggerprice"] = str(trig_dec)
         if trailing_stop_loss is not None:
-            body["trailingStopLoss"] = str(to_decimal(trailing_stop_loss, "0"))
+            if isinstance(trailing_stop_loss, bool):
+                raise ContractError("[ANGELONE] trailing_stop_loss must not be a boolean")
+            tsl_dec = to_decimal(trailing_stop_loss, "NaN")
+            if not tsl_dec.is_finite() or tsl_dec < Decimal("0"):
+                raise ContractError("[ANGELONE] trailing_stop_loss must be a finite >= 0 number")
+            body["trailingStopLoss"] = str(tsl_dec)
         if clean_tag:
             body["ordertag"] = clean_tag
 
@@ -554,22 +695,45 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         del offset
         if post_only:
             raise ContractError("[ANGELONE] SmartAPI does not support post_only orders")
-        ot_lower = str(order_type or "limit").strip().lower()
-        side = str(
+        if order_type is None or not str(order_type).strip():
+            raise ContractError("[ANGELONE] order_type must not be empty")
+        ot_lower = str(order_type).strip().lower()
+
+        inferred_side = ""
+        type_token = ot_lower
+        for prefix, p_side in (
+            ("buy-", "BUY"),
+            ("buy_", "BUY"),
+            ("sell-", "SELL"),
+            ("sell_", "SELL"),
+        ):
+            if ot_lower.startswith(prefix):
+                inferred_side = p_side
+                type_token = ot_lower[len(prefix) :]
+                break
+
+        ao_type = _MAKE_ORDER_TYPE_MAP.get(type_token)
+        if ao_type is None:
+            raise ContractError(
+                f"[ANGELONE] Unsupported make_order order_type: {order_type!r}; "
+                f"expected buy/sell limit, market, stop-limit, or stop-market"
+            )
+
+        explicit_side = str(
             kwargs.get("side")
             or (extra_data.get("side") if isinstance(extra_data, Mapping) else "")
-            or ("SELL" if ot_lower.startswith("sell") else "BUY")
-        ).upper()
-        if "market" in ot_lower and "stop" in ot_lower:
-            ao_type = "STOPLOSS_MARKET"
-        elif "stop" in ot_lower:
-            ao_type = "STOPLOSS_LIMIT"
-        elif "market" in ot_lower:
-            ao_type = "MARKET"
-        else:
-            ao_type = "LIMIT"
+            or ""
+        ).strip()
+        side = (explicit_side or inferred_side or "BUY").upper()
+        if side not in {"BUY", "SELL"}:
+            raise ContractError(f"[ANGELONE] Unsupported order side: {side!r}")
 
-        qty_int = int(to_decimal(volume, "0"))
+        qty_int = _require_non_bool_int(volume, field_name="volume", min_value=1)
+        disc_int = _require_non_bool_int(
+            kwargs.get("disclosed_quantity", 0),
+            field_name="disclosed_quantity",
+            min_value=0,
+        )
         def_var = "STOPLOSS" if "STOPLOSS" in ao_type else "NORMAL"
         return self.place_order(
             symbol=str(symbol),
@@ -581,7 +745,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             variety=str(kwargs.get("variety") or def_var),
             product_type=str(kwargs.get("product_type") or "INTRADAY"),
             duration=str(kwargs.get("duration") or "DAY"),
-            disclosed_quantity=int(kwargs.get("disclosed_quantity", 0)),
+            disclosed_quantity=disc_int,
             order_tag=str(kwargs.get("order_tag") or ""),
             trading_symbol=kwargs.get("trading_symbol"),
             client_order_id=client_order_id,
@@ -603,9 +767,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         trading_symbol: str | None = None,
     ) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/order/v1/modifyOrder`."""
-        oid = validate_no_control_chars(str(order_id or "").strip(), field_name="orderid")
-        if not oid:
-            raise ContractError("[ANGELONE] orderid is required for modifyOrder")
+        oid = _require_non_bool_id(order_id, field_name="orderid")
         exch, tok = parse_angelone_symbol(symbol)
         canon = f"{exch}:{tok}"
         tsym = self.resolve_trading_symbol(canon, explicit_trading_symbol=trading_symbol)
@@ -616,14 +778,39 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         norm_dur = str(duration or "DAY").strip().upper()
         if norm_var not in _VALID_VARIETIES:
             raise ContractError(f"[ANGELONE] Invalid variety {variety!r}")
+        if norm_var == "ROBO":
+            raise ContractError(
+                "[ANGELONE] ROBO bracket variety is blocked by Angel One SmartAPI (AB2002)"
+            )
         if norm_otype not in _VALID_ORDER_TYPES:
             raise ContractError(f"[ANGELONE] Invalid ordertype {order_type!r}")
         if norm_prod not in _VALID_PRODUCT_TYPES:
             raise ContractError(f"[ANGELONE] Invalid producttype {product_type!r}")
+        if norm_prod == "BO":
+            raise ContractError(
+                "[ANGELONE] BO bracket producttype is blocked by Angel One SmartAPI (AB2002)"
+            )
         if norm_dur not in _VALID_DURATIONS:
             raise ContractError(f"[ANGELONE] Invalid duration {duration!r}")
-        if int(quantity) <= 0:
-            raise ContractError(f"[ANGELONE] Amended quantity must be > 0, got {quantity!r}")
+        if norm_dur == "IOC" and exch == "MCX":
+            raise ContractError(
+                "[ANGELONE] Official SmartAPI prohibits IOC orders for MCX commodities segment"
+            )
+
+        qty_int = _require_non_bool_int(quantity, field_name="quantity", min_value=1)
+        if isinstance(price, bool):
+            raise ContractError("[ANGELONE] price must not be a boolean")
+        price_dec = to_decimal(price, "NaN")
+        if not price_dec.is_finite() or price_dec < Decimal("0"):
+            raise ContractError(f"[ANGELONE] Invalid modifyOrder price: {price!r}")
+        if norm_otype in {"LIMIT", "STOPLOSS_LIMIT"} and price_dec <= Decimal("0"):
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} modifyOrder requires a positive price, got {price_dec}"
+            )
+        if norm_otype in {"MARKET", "STOPLOSS_MARKET"} and price_dec != Decimal("0"):
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} modifyOrder must have price == 0, got {price_dec}"
+            )
 
         body: dict[str, Any] = {
             "variety": norm_var,
@@ -631,16 +818,41 @@ class AngelOneRequestDataStock(AngelOneRequestData):
             "ordertype": norm_otype,
             "producttype": norm_prod,
             "duration": norm_dur,
-            "price": str(to_decimal(price, "0")),
-            "quantity": str(int(quantity)),
+            "price": str(price_dec),
+            "quantity": str(qty_int),
             "tradingsymbol": tsym,
             "symboltoken": tok,
             "exchange": exch,
         }
         if trigger_price is not None:
-            body["triggerprice"] = str(to_decimal(trigger_price, "0"))
+            if isinstance(trigger_price, bool):
+                raise ContractError("[ANGELONE] trigger_price must not be a boolean")
+            trig_dec = to_decimal(trigger_price, "NaN")
+            if not trig_dec.is_finite() or trig_dec < Decimal("0"):
+                raise ContractError(f"[ANGELONE] Invalid trigger_price: {trigger_price!r}")
+            if norm_otype in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"} and trig_dec <= Decimal("0"):
+                raise ContractError(
+                    f"[ANGELONE] {norm_otype} modifyOrder requires positive trigger_price"
+                )
+            body["triggerprice"] = str(trig_dec)
+        elif norm_otype in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
+            raise ContractError(
+                f"[ANGELONE] {norm_otype} modifyOrder requires explicit positive trigger_price"
+            )
+
         if disclosed_quantity is not None:
-            body["disclosedquantity"] = str(max(0, int(disclosed_quantity)))
+            disc_int = _require_non_bool_int(
+                disclosed_quantity, field_name="disclosed_quantity", min_value=0
+            )
+            if disc_int > qty_int:
+                raise ContractError(
+                    f"[ANGELONE] disclosed_quantity ({disc_int}) exceeds quantity ({qty_int})"
+                )
+            if disc_int > 0 and exch in {"NFO", "BFO"}:
+                raise ContractError(
+                    f"[ANGELONE] disclosed_quantity is not permitted on {exch} F&O derivatives"
+                )
+            body["disclosedquantity"] = str(disc_int)
 
         return self.request(
             "modify_order",
@@ -662,9 +874,7 @@ class AngelOneRequestDataStock(AngelOneRequestData):
     ) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/order/v1/cancelOrder`."""
         del extra_data
-        oid = validate_no_control_chars(str(order_id or "").strip(), field_name="orderid")
-        if not oid:
-            raise ContractError("[ANGELONE] orderid is required for cancelOrder")
+        oid = _require_non_bool_id(order_id, field_name="orderid")
         variety = str(kwargs.get("variety") or "NORMAL").strip().upper()
         if variety not in _VALID_VARIETIES:
             raise ContractError(f"[ANGELONE] Invalid variety {variety!r} (AB1008)")
@@ -703,6 +913,8 @@ class AngelOneRequestDataStock(AngelOneRequestData):
 
     def get_order_details(self, unique_order_id: str, *, symbol: str = "") -> RequestData:
         """Call official `GET /rest/secure/angelbroking/order/v1/details/{UniqueOrderID}`."""
+        if isinstance(unique_order_id, bool):
+            raise ContractError("[ANGELONE] uniqueorderid must not be a boolean")
         clean_uoid = _validate_unique_order_id(unique_order_id)
         return self.request(
             "get_order_details",
@@ -719,6 +931,8 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         self, symbol: Any, order_id: Any, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
         del extra_data, kwargs
+        if isinstance(order_id, bool):
+            raise ContractError("[ANGELONE] order_id must not be a boolean")
         return self.get_order_details(str(order_id), symbol=str(symbol or ""))
 
     def get_trade_book(self) -> RequestData:
@@ -877,6 +1091,8 @@ class AngelOneRequestDataStock(AngelOneRequestData):
     def convert_position(self, params: Mapping[str, Any]) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/order/v1/convertPosition`."""
         body = {str(k): v for k, v in params.items() if v is not None}
+        if not body:
+            raise ContractError("[ANGELONE] convertPosition requires non-empty parameters")
         return self.request("convert_position", body=body, operation_kind="write")
 
     # ------------------------------------------------------------------
@@ -914,22 +1130,19 @@ class AngelOneRequestDataStock(AngelOneRequestData):
     def modify_gtt_rule(self, params: Mapping[str, Any]) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/gtt/v1/modifyRule`."""
         body = {str(k): v for k, v in params.items() if v is not None}
-        if not body.get("id"):
-            raise ContractError("[ANGELONE] GTT rule id is required for modifyRule")
+        body["id"] = _require_non_bool_id(body.get("id"), field_name="id")
         return self.request("gtt_modify_rule", body=body, operation_kind="write")
 
     def cancel_gtt_rule(self, rule_id: str | int, symbol: str) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/gtt/v1/cancelRule`."""
         exch, tok = parse_angelone_symbol(symbol)
-        rid = validate_no_control_chars(str(rule_id).strip(), field_name="id")
-        if not rid:
-            raise ContractError("[ANGELONE] GTT rule id must not be empty")
+        rid = _require_non_bool_id(rule_id, field_name="id")
         body = {"id": rid, "symboltoken": tok, "exchange": exch}
         return self.request("gtt_cancel_rule", body=body, operation_kind="write")
 
     def get_gtt_rule_details(self, rule_id: str | int) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/gtt/v1/ruleDetails`."""
-        rid = validate_no_control_chars(str(rule_id).strip(), field_name="id")
+        rid = _require_non_bool_id(rule_id, field_name="id")
         return self.request("gtt_rule_details", body={"id": rid}, operation_kind="read")
 
     def list_gtt_rules(
@@ -940,10 +1153,15 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         count: int = 10,
     ) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/gtt/v1/ruleList`."""
+        clean_page = _require_non_bool_int(page, field_name="page", min_value=1)
+        clean_count = _require_non_bool_int(count, field_name="count", min_value=1)
+        clean_status = [str(s).strip().upper() for s in status if str(s).strip()]
+        if not clean_status:
+            raise ContractError("[ANGELONE] GTT status filter list must not be empty")
         body = {
-            "status": [str(s).strip().upper() for s in status if str(s).strip()],
-            "page": max(1, int(page)),
-            "count": max(1, int(count)),
+            "status": clean_status,
+            "page": clean_page,
+            "count": clean_count,
         }
         return self.request("gtt_rule_list", body=body, operation_kind="read")
 
@@ -1039,14 +1257,11 @@ class AngelOneRequestDataStock(AngelOneRequestData):
         Note: Non-POA Demat sell authorisation requires subsequent interactive CDSL browser form
         submission (`https://edis.cdslindia.com/eDIS/VerifyDIS/`).
         """
-        clean_isin = validate_no_control_chars(str(isin or "").strip().upper(), field_name="isin")
-        if not clean_isin or int(quantity) <= 0:
-            raise ContractError(
-                "[ANGELONE] Valid isin and positive quantity required for verifyDis"
-            )
+        clean_isin = _require_non_bool_id(isin, field_name="isin").upper()
+        qty_int = _require_non_bool_int(quantity, field_name="quantity", min_value=1)
         return self.request(
             "edis_verify_dis",
-            body={"isin": clean_isin, "quantity": str(int(quantity))},
+            body={"isin": clean_isin, "quantity": str(qty_int)},
             operation_kind="write",
         )
 
@@ -1060,16 +1275,16 @@ class AngelOneRequestDataStock(AngelOneRequestData):
     ) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/edis/v1/generateTPIN`."""
         body = {
-            "dpId": validate_no_control_chars(dp_id.strip(), field_name="dpId"),
-            "ReqId": validate_no_control_chars(req_id.strip(), field_name="ReqId"),
-            "boid": validate_no_control_chars(boid.strip(), field_name="boid"),
-            "pan": validate_no_control_chars(pan.strip().upper(), field_name="pan"),
+            "dpId": _require_non_bool_id(dp_id, field_name="dpId"),
+            "ReqId": _require_non_bool_id(req_id, field_name="ReqId"),
+            "boid": _require_non_bool_id(boid, field_name="boid"),
+            "pan": _require_non_bool_id(pan, field_name="pan").upper(),
         }
         return self.request("edis_generate_tpin", body=body, operation_kind="write")
 
     def edis_get_tran_status(self, req_id: str) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/edis/v1/getTranStatus`."""
-        clean_req = validate_no_control_chars(str(req_id or "").strip(), field_name="ReqId")
+        clean_req = _require_non_bool_id(req_id, field_name="ReqId")
         return self.request(
             "edis_get_tran_status",
             body={"ReqId": clean_req},

@@ -6,10 +6,10 @@ Replaces legacy fake `transport.py` (which returned a dict and performed zero HT
   `AmbiguousWriteError` on post-connect timeouts or HTTP 5xx).
 - Enforces official SmartAPI Rate Limit table (`https://smartapi.angelone.in/docs/RateLimit`):
   - Cumulative 9 req/s across `placeOrder`, `modifyOrder`, `cancelOrder` (and GTT write rules)
+  - 3 req/s on `getProfile`
   - 2 req/s on `getRMS` and `getCandleData`
-  - 1 req/s on `loginByPassword`, `generateTokens`, `getOrderBook`, `getTradeBook`, `getPosition`,
-    `getHolding`, `getAllHolding`, `searchScrip`, `optionGreek`
-  - 10 req/s on `market/v1/quote/`, `getLtpData`, `convertPosition`, `margin/v1/batch`, `details/*`
+  - 10 req/s on `market/v1/quote/`, `getLtpData`, `details/*`, `convertPosition`,
+    `margin/v1/batch`, and `gtt/v1/rule*`
 - Implements real session generation (`POST /rest/auth/angelbroking/user/v1/loginByPassword`),
   token refresh/rotation (`POST /rest/auth/angelbroking/jwt/v1/generateTokens`), publisher OAuth
   redirect binding, profile fetch, logout, and daily `00:00 IST` midnight session expiry.
@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from decimal import Decimal
+from typing import Any, Self
 
 import httpx
 from bt_api_base.adapter.security import CredentialBinding
@@ -61,7 +63,10 @@ from bt_api_angelone.environment import AngelOneEndpointProfile, AngelOneEnviron
 from bt_api_angelone.errors import AngelOneErrorTranslator, is_angelone_payload_success
 from bt_api_angelone.exchange_data import AngelOneExchangeDataStock
 
+DEFAULT_MAX_SCRIP_MASTER_BYTES: int = 64 * 1024 * 1024  # 64 MiB defensive streaming cap
+
 __all__ = [
+    "DEFAULT_MAX_SCRIP_MASTER_BYTES",
     "AngelOneRequestData",
     "WireEntryTracker",
     "build_default_angelone_rate_limiter",
@@ -73,6 +78,40 @@ class WireEntryTracker:
     """Tracks whether execution entered the HTTP wire call during a single-attempt write."""
 
     entered: bool = False
+
+
+def _validate_timeout_sec(raw_value: Any) -> float:
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int | float | str | Decimal):
+        raise ContractError(
+            f"[ANGELONE] timeout_sec must be a finite positive number, got {raw_value!r}"
+        )
+    try:
+        timeout = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            f"[ANGELONE] timeout_sec must be a finite positive number, got {raw_value!r}"
+        ) from exc
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        raise ContractError(
+            f"[ANGELONE] timeout_sec must be a finite positive number, got {raw_value!r}"
+        )
+    return timeout
+
+
+def _validate_int_option(raw_value: Any, *, field_name: str, min_value: int = 0) -> int:
+    if isinstance(raw_value, bool):
+        raise ContractError(f"[ANGELONE] {field_name} must be an integer, got bool {raw_value!r}")
+    if isinstance(raw_value, int):
+        parsed = raw_value
+    elif isinstance(raw_value, str) and raw_value.strip().lstrip("-").isdigit():
+        parsed = int(raw_value.strip())
+    else:
+        raise ContractError(
+            f"[ANGELONE] {field_name} must be an integer >= {min_value}, got {raw_value!r}"
+        )
+    if parsed < min_value:
+        raise ContractError(f"[ANGELONE] {field_name} must be >= {min_value}, got {parsed}")
+    return parsed
 
 
 def build_default_angelone_rate_limiter() -> RateLimiter:
@@ -120,6 +159,15 @@ def build_default_angelone_rate_limiter() -> RateLimiter:
                 scope=RateLimitScope.ENDPOINT,
                 endpoint="/rest/secure/angelbroking/user/v1/getRMS",
             ),
+            # User Profile: 3 req/s
+            RateLimitRule(
+                name="angelone_user_profile",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=3,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/user/v1/getProfile",
+            ),
             # Market Data Quote API: 10 req/s (500/min, 5000/hr)
             RateLimitRule(
                 name="angelone_market_quote",
@@ -128,6 +176,51 @@ def build_default_angelone_rate_limiter() -> RateLimiter:
                 interval=1,
                 scope=RateLimitScope.ENDPOINT,
                 endpoint="/rest/secure/angelbroking/market/v1/quote*",
+            ),
+            # LTP Data: 10 req/s
+            RateLimitRule(
+                name="angelone_ltp_data",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=10,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/order/v1/getLtpData",
+            ),
+            # Individual Order Details: 10 req/s
+            RateLimitRule(
+                name="angelone_order_details",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=10,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/order/v1/details/*",
+            ),
+            # Convert Position: 10 req/s
+            RateLimitRule(
+                name="angelone_convert_position",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=10,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/order/v1/convertPosition",
+            ),
+            # Batch Margin Calculator: 10 req/s
+            RateLimitRule(
+                name="angelone_margin_calculator",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=10,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/margin/v1/batch",
+            ),
+            # GTT Rule Details & List: 10 req/s
+            RateLimitRule(
+                name="angelone_gtt_reads",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=10,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/rest/secure/angelbroking/gtt/v1/rule*",
             ),
             # Global safety ceiling
             RateLimitRule(
@@ -182,8 +275,21 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             "async_transport", None
         )
         rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
-        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
-        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+        raw_timeout = working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0))
+        raw_retries = working_kwargs.pop("max_read_retries", 2)
+        raw_max_scrip_bytes = working_kwargs.pop(
+            "max_scrip_master_bytes", DEFAULT_MAX_SCRIP_MASTER_BYTES
+        )
+
+        timeout_sec = _validate_timeout_sec(raw_timeout)
+        max_read_retries = _validate_int_option(
+            raw_retries, field_name="max_read_retries", min_value=0
+        )
+        max_scrip_master_bytes = _validate_int_option(
+            raw_max_scrip_bytes, field_name="max_scrip_master_bytes", min_value=1
+        )
+        # Ensure base Feed doesn't trip if caller passed non-float timeout
+        working_kwargs["timeout"] = timeout_sec
 
         if allow_env_credentials:
             self._populate_env_credentials_if_missing(working_kwargs)
@@ -195,6 +301,9 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         self._http_client.close()
 
         try:
+            self._session_lock = threading.RLock()
+            self._wire_local = threading.local()
+            self._max_scrip_master_bytes = max_scrip_master_bytes
             self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
             self._params = AngelOneExchangeDataStock(
                 paper=raw_paper,
@@ -247,8 +356,6 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 binding=self._credential_binding,
                 transport=async_transport,
             )
-            self._wire_local = threading.local()
-            self._session_lock = threading.RLock()
             self._is_closed = False
             self._connected = True
         except BaseException:
@@ -256,6 +363,20 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 if hasattr(self, "http_engine"):
                     self.http_engine.close()
             raise
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.disconnect()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     @staticmethod
     def _populate_env_credentials_if_missing(target: dict[str, Any]) -> None:
@@ -287,7 +408,8 @@ class AngelOneRequestData(Feed, RestFeedMixin):
 
     @property
     def credential_binding(self) -> CredentialBinding:
-        return self._credential_binding
+        with self._session_lock:
+            return self._credential_binding
 
     @property
     def environment(self) -> AngelOneEnvironment:
@@ -299,32 +421,40 @@ class AngelOneRequestData(Feed, RestFeedMixin):
 
     @property
     def client_code(self) -> str:
-        return (
-            str(self._credential_binding.public_metadata.get("client_code") or "").strip().upper()
-        )
+        with self._session_lock:
+            return (
+                str(self._credential_binding.public_metadata.get("client_code") or "")
+                .strip()
+                .upper()
+            )
 
     @property
     def feed_token(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("feed_token") or "").strip()
+        with self._session_lock:
+            return str(self._credential_binding.extra_secrets.get("feed_token") or "").strip()
 
     @property
     def refresh_token(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("refresh_token") or "").strip()
+        with self._session_lock:
+            return str(self._credential_binding.extra_secrets.get("refresh_token") or "").strip()
 
     def has_credentials(self) -> bool:
-        if self._is_closed:
-            return False
-        if not has_usable_angelone_session(self._credential_binding):
-            return False
+        with self._session_lock:
+            if self._is_closed:
+                return False
+            if not has_usable_angelone_session(self._credential_binding):
+                return False
+            issued_at = self._token_issued_at_utc
         return not (
-            self._token_issued_at_utc is not None
-            and is_token_expired_by_ist_midnight(
-                self._token_issued_at_utc, now_utc=datetime.now(UTC)
-            )
+            issued_at is not None
+            and is_token_expired_by_ist_midnight(issued_at, now_utc=datetime.now(UTC))
         )
 
     def has_refresh_token(self) -> bool:
-        return (not self._is_closed) and has_refreshable_angelone_session(self._credential_binding)
+        with self._session_lock:
+            return (not self._is_closed) and has_refreshable_angelone_session(
+                self._credential_binding
+            )
 
     def is_connected(self) -> bool:
         return self._connected and not self._is_closed
@@ -381,8 +511,10 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             tracker.entered = True
 
     def _build_headers(self, *, include_authorization: bool = True) -> dict[str, str]:
+        with self._session_lock:
+            binding = self._credential_binding
         return build_smartapi_headers(
-            self._credential_binding,
+            binding,
             device_meta=self._device_meta,
             include_authorization=include_authorization,
         )
@@ -497,22 +629,60 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         }
         return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
 
-    def fetch_public_scrip_master(self) -> list[dict[str, Any]]:
-        """Download public `OpenAPIScripMaster.json` instrument catalog (no auth required)."""
+    def fetch_public_scrip_master(self, *, max_bytes: int | None = None) -> list[dict[str, Any]]:
+        """Download public `OpenAPIScripMaster.json` catalog with streaming byte-cap guard."""
         if self._is_closed:
             raise ContractError("[ANGELONE] AngelOneRequestData is already closed")
-        client = self.http_engine._get_client()
-        resp = client.get(
-            self._profile.scrip_master_url,
-            headers={"Accept": "application/json"},
+        limit_bytes = (
+            self._max_scrip_master_bytes
+            if max_bytes is None
+            else _validate_int_option(max_bytes, field_name="max_bytes", min_value=1)
         )
-        if resp.status_code >= 400:
+        client = self.http_engine._get_client()
+        raw_buf = bytearray()
+        try:
+            with client.stream(
+                "GET",
+                self._profile.scrip_master_url,
+                headers={"Accept": "application/json"},
+            ) as resp:
+                if resp.status_code >= 400:
+                    raise RequestFailedError(
+                        venue="ANGELONE",
+                        status_code=resp.status_code,
+                        message=(
+                            f"GET OpenAPIScripMaster.json failed with HTTP {resp.status_code}"
+                        ),
+                    )
+                content_length = resp.headers.get("Content-Length")
+                if content_length and content_length.strip().isdigit():
+                    declared_len = int(content_length.strip())
+                    if declared_len > limit_bytes:
+                        raise ContractError(
+                            f"[ANGELONE] OpenAPIScripMaster.json Content-Length {declared_len} "
+                            f"exceeds max_bytes {limit_bytes}"
+                        )
+                for chunk in resp.iter_bytes():
+                    raw_buf.extend(chunk)
+                    if len(raw_buf) > limit_bytes:
+                        raise ContractError(
+                            f"[ANGELONE] OpenAPIScripMaster.json payload exceeded max_bytes "
+                            f"limit ({limit_bytes} bytes)"
+                        )
+        except httpx.HTTPError as exc:
             raise RequestFailedError(
                 venue="ANGELONE",
-                status_code=resp.status_code,
-                message=f"GET OpenAPIScripMaster.json failed with HTTP {resp.status_code}",
-            )
-        parsed = json.loads(resp.text)
+                status_code=None,
+                message=f"GET OpenAPIScripMaster.json transport error: {exc}",
+            ) from exc
+
+        try:
+            parsed = json.loads(raw_buf.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ContractError(
+                f"[ANGELONE] OpenAPIScripMaster.json returned malformed JSON: {exc}"
+            ) from exc
+
         if not isinstance(parsed, list):
             raise ContractError("[ANGELONE] OpenAPIScripMaster.json did not return a JSON array")
         return [dict(r) for r in parsed if isinstance(r, Mapping)]
@@ -527,10 +697,12 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         state: str | None = None,
     ) -> str:
         """Return official SmartAPI Publisher OAuth login URL."""
-        if not self._credential_binding.api_key:
+        with self._session_lock:
+            api_key = self._credential_binding.api_key
+        if not api_key:
             raise ContractError("[ANGELONE] api_key is required to generate publisher login URL")
         return build_publisher_login_url(
-            self._credential_binding.api_key,
+            api_key,
             redirect_url=redirect_url,
             state=state,
             environment=self._environment,
@@ -589,6 +761,24 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             if extra.get("jwt_token"):
                 self._token_issued_at_utc = datetime.now(UTC)
 
+    def _clear_session_tokens(self) -> None:
+        with self._session_lock:
+            extra = dict(self._credential_binding.extra_secrets)
+            extra.pop("jwt_token", None)
+            extra.pop("refresh_token", None)
+            extra.pop("feed_token", None)
+            self._credential_binding = CredentialBinding(
+                venue="ANGELONE",
+                api_key=self._credential_binding.api_key,
+                api_secret=self._credential_binding.api_secret,
+                passphrase=self._credential_binding.passphrase,
+                extra_secrets=extra,
+                public_metadata=dict(self._credential_binding.public_metadata),
+            )
+            self.http_engine.binding = self._credential_binding
+            self.async_http_engine.binding = self._credential_binding
+            self._token_issued_at_utc = None
+
     def generate_session(
         self,
         *,
@@ -598,14 +788,16 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         state: str | None = None,
     ) -> RequestData:
         """Call official `POST /rest/auth/angelbroking/user/v1/loginByPassword`."""
+        with self._session_lock:
+            binding = self._credential_binding
         cc = client_code or self.client_code
         pwd = (
             password
-            or str(self._credential_binding.extra_secrets.get("password") or "")
-            or (self._credential_binding.passphrase or "")
-            or (self._credential_binding.api_secret or "")
+            or str(binding.extra_secrets.get("password") or "")
+            or (binding.passphrase or "")
+            or (binding.api_secret or "")
         )
-        totp_val = totp or str(self._credential_binding.extra_secrets.get("totp") or "")
+        totp_val = totp or str(binding.extra_secrets.get("totp") or "")
         body = build_login_payload(
             client_code=cc,
             password=pwd,
@@ -639,9 +831,10 @@ class AngelOneRequestData(Feed, RestFeedMixin):
 
         Rotates and updates `jwt_token`, `refresh_token`, and `feed_token` atomically.
         """
+        with self._session_lock:
+            has_jwt = bool(self._credential_binding.extra_secrets.get("jwt_token"))
         rt = refresh_token or self.refresh_token
         body = build_refresh_token_payload(rt)
-        has_jwt = bool(self._credential_binding.extra_secrets.get("jwt_token"))
         resp = self.request(
             "generate_tokens",
             body=body,
@@ -673,28 +866,15 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         )
         if not cc:
             raise ContractError("[ANGELONE] clientcode is required for logout")
-        resp = self.request(
-            "logout",
-            body={"clientcode": cc},
-            operation_kind="write",
-            include_authorization=True,
-        )
-        with self._session_lock:
-            extra = dict(self._credential_binding.extra_secrets)
-            extra.pop("jwt_token", None)
-            extra.pop("refresh_token", None)
-            extra.pop("feed_token", None)
-            self._credential_binding = CredentialBinding(
-                venue="ANGELONE",
-                api_key=self._credential_binding.api_key,
-                api_secret=self._credential_binding.api_secret,
-                passphrase=self._credential_binding.passphrase,
-                extra_secrets=extra,
-                public_metadata=dict(self._credential_binding.public_metadata),
+        try:
+            resp = self.request(
+                "logout",
+                body={"clientcode": cc},
+                operation_kind="write",
+                include_authorization=True,
             )
-            self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
-            self._token_issued_at_utc = None
+        finally:
+            self._clear_session_tokens()
         return resp
 
     def cancel_all(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> Any:
