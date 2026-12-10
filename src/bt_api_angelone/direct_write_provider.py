@@ -352,6 +352,7 @@ class AngelOneDirectWriteProvider:
         self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
         self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._order_id_by_tag: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._tag_by_order_id: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._order_id_by_uoid: OrderedDict[str, str] = OrderedDict()
         self._uoid_by_order_id: OrderedDict[str, str] = OrderedDict()
         self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
@@ -490,6 +491,8 @@ class AngelOneDirectWriteProvider:
                 tag_key = (snap.account_id, tag_str)
                 self._order_id_by_tag[tag_key] = oid_str
                 self._order_id_by_tag.move_to_end(tag_key)
+                self._tag_by_order_id[oid_str] = tag_key
+                self._tag_by_order_id.move_to_end(oid_str)
             if uoid_str:
                 self._order_id_by_uoid[uoid_str] = oid_str
                 self._order_id_by_uoid.move_to_end(uoid_str)
@@ -522,6 +525,12 @@ class AngelOneDirectWriteProvider:
                 evicted_uoid = self._uoid_by_order_id.pop(evicted_oid, None)
                 if evicted_uoid is not None:
                     self._order_id_by_uoid.pop(evicted_uoid, None)
+                evicted_tag_key = self._tag_by_order_id.pop(evicted_oid, None)
+                if (
+                    evicted_tag_key is not None
+                    and self._order_id_by_tag.get(evicted_tag_key) == evicted_oid
+                ):
+                    self._order_id_by_tag.pop(evicted_tag_key, None)
                 self._strategy_by_order_id.pop(evicted_oid, None)
                 if self._order_id_by_coid.get(evicted_coid) == evicted_oid:
                     self._order_id_by_coid.pop(evicted_coid, None)
@@ -595,8 +604,9 @@ class AngelOneDirectWriteProvider:
                 if extracted.execution_unknown:
                     return self._unknown(grant, native_id, extracted.code, extracted.message)
                 return self._reject(grant, native_id, extracted.code, extracted.message)
-            sc = getattr(exc, "status_code", None)
-            if sc is not None and (int(sc) >= 500 or int(sc) == 408):
+            sc_raw = getattr(exc, "status_code", None)
+            sc = sc_raw if (not isinstance(sc_raw, bool) and isinstance(sc_raw, int)) else None
+            if sc is not None and (sc >= 500 or sc == 408):
                 return self._unknown(grant, native_id, f"HTTP_{sc}", exc)
             return self._reject(
                 grant,
@@ -719,6 +729,10 @@ class AngelOneDirectWriteProvider:
         stop_price: Decimal | None,
         spec: InstrumentSpec | None,
     ) -> tuple[str, str] | None:
+        if price is not None and price <= Decimal("0"):
+            return ("AB9008", f"Order price must be > 0, got {price}")
+        if stop_price is not None and stop_price <= Decimal("0"):
+            return ("AB9009", f"Trigger price must be > 0, got {stop_price}")
         if spec is None or spec.tick_size <= Decimal("0"):
             return None
         if price is not None and (price % spec.tick_size) != Decimal("0"):
@@ -732,6 +746,40 @@ class AngelOneDirectWriteProvider:
                 f"Trigger price {stop_price} is not aligned to tick_size {spec.tick_size}",
             )
         return None
+
+    @staticmethod
+    def _validate_disclosed_quantity(
+        raw_value: Any,
+        *,
+        shares_int: int,
+        canon_sym: str,
+    ) -> tuple[int | None, tuple[str, str] | None]:
+        if raw_value is None:
+            return None, None
+        if isinstance(raw_value, bool):
+            return None, ("AB9007", "disclosed_quantity must not be a boolean")
+        try:
+            dec = to_decimal(raw_value, default=None)
+        except ContractError as exc:
+            return None, ("AB9007", str(exc))
+        if dec < Decimal("0") or dec != dec.to_integral_value():
+            return None, (
+                "AB9007",
+                f"disclosed_quantity must be a non-negative integer, got {dec}",
+            )
+        disc_int = int(dec)
+        if disc_int > shares_int:
+            return None, (
+                "AB9007",
+                f"disclosed_quantity {disc_int} cannot exceed order quantity {shares_int}",
+            )
+        exch = canon_sym.split(":", 1)[0]
+        if disc_int > 0 and exch in {"NFO", "BFO"}:
+            return None, (
+                "AB9007",
+                f"Disclosed quantity is prohibited on derivatives segment {exch}",
+            )
+        return disc_int, None
 
     def _resolve_trading_symbol_with_spec(
         self,
@@ -778,6 +826,15 @@ class AngelOneDirectWriteProvider:
         except (UnsupportedQuantityConversionError, ContractError) as exc:
             return self._reject(grant, native_id, "AB1009", exc)
 
+        duration = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
+        if duration == "IOC" and canon_sym.startswith("MCX:"):
+            return self._reject(
+                grant,
+                native_id,
+                "AB1008",
+                "Official SmartAPI prohibits IOC orders for MCX commodities segment",
+            )
+
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         explicit_tsym = str(ext.get("tradingsymbol")).strip() if ext.get("tradingsymbol") else None
         tsym = self._resolve_trading_symbol_with_spec(
@@ -795,14 +852,40 @@ class AngelOneDirectWriteProvider:
             err_code = "AB4008" if "ordertag" in str(exc) else "AB9006"
             return self._reject(grant, native_id, err_code, exc)
 
-        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+        disc_val, disc_err = self._validate_disclosed_quantity(
+            ext.get("disclosed_quantity", 0),
+            shares_int=shares_int,
+            canon_sym=canon_sym,
+        )
+        if disc_err is not None:
+            return self._reject(grant, native_id, disc_err[0], disc_err[1])
 
-        if request.order_type == OrderType.STOP_LIMIT:
+        if request.order_type == OrderType.LIMIT:
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB9008",
+                    "LIMIT order requires positive price > 0",
+                )
+            ao_otype = "LIMIT"
+            eff_variety = variety or "NORMAL"
+            trig_px: Decimal | None = None
+        elif request.order_type == OrderType.STOP_LIMIT:
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB9008",
+                    "STOPLOSS_LIMIT order requires positive price > 0",
+                )
             ao_otype = "STOPLOSS_LIMIT"
             eff_variety = variety or "STOPLOSS"
-            trig_px = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -811,9 +894,20 @@ class AngelOneDirectWriteProvider:
                     "STOPLOSS_LIMIT order requires stop_price / trigger_price > 0",
                 )
         elif request.order_type == OrderType.STOP_MARKET:
+            if request.price is not None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB9008",
+                    "STOPLOSS_MARKET order must not specify a limit price",
+                )
             ao_otype = "STOPLOSS_MARKET"
             eff_variety = variety or "STOPLOSS"
-            trig_px = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -822,15 +916,28 @@ class AngelOneDirectWriteProvider:
                     "STOPLOSS_MARKET order requires stop_price / trigger_price > 0",
                 )
         elif request.order_type == OrderType.MARKET:
+            if request.price is not None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB9008",
+                    "MARKET order must not specify a limit price",
+                )
             ao_otype = "MARKET"
             eff_variety = variety or "NORMAL"
-            trig_px = Decimal("0")
+            trig_px = None
         else:
-            ao_otype = "LIMIT"
-            eff_variety = variety or "NORMAL"
-            trig_px = Decimal("0")
+            return self._reject(
+                grant,
+                native_id,
+                "AB1008",
+                f"Unsupported SmartAPI order_type {request.order_type!r}",
+            )
 
-        duration = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
+        px_err = self._validate_price_against_spec(request.price, trig_px, spec)
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
         product_type = str(ext.get("product_type") or "INTRADAY").strip().upper()
 
         with self._feed.track_wire_entry() as wire_state:
@@ -841,11 +948,11 @@ class AngelOneDirectWriteProvider:
                     quantity=shares_int,
                     order_type=ao_otype,
                     price=request.price if request.price is not None else Decimal("0"),
-                    trigger_price=trig_px,
+                    trigger_price=trig_px if trig_px is not None else Decimal("0"),
                     variety=eff_variety,
                     product_type=product_type,
                     duration=duration,
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    disclosed_quantity=disc_val if disc_val is not None else 0,
                     order_tag=tag_str,
                     scrip_consent=str(ext.get("scrip_consent") or "yes"),
                     trading_symbol=tsym,
@@ -956,6 +1063,22 @@ class AngelOneDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None:
+            if canon_sym != prior.symbol:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_SYMBOL_MISMATCH",
+                    f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+                )
+            if prior.status not in _ACTIVE_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB1014",
+                    f"Cannot amend order {target_oid} in terminal status {prior.status.value}",
+                )
+
         ext = request.venue_extensions
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         explicit_tsym = (
@@ -982,15 +1105,17 @@ class AngelOneDirectWriteProvider:
             except Exception:
                 remote_row = {}
 
-        eff_price = (
-            request.new_price
-            if request.new_price is not None
-            else (
-                prior.price
-                if prior is not None and prior.price is not None
-                else to_decimal(remote_row.get("price"), "0")
-            )
-        )
+        eff_price: Decimal | None
+        if request.new_price is not None:
+            eff_price = request.new_price
+        elif prior is not None and prior.price is not None:
+            eff_price = prior.price
+        elif remote_row.get("price") not in (None, ""):
+            rem_px = to_decimal(remote_row.get("price"), "0")
+            eff_price = rem_px if rem_px > Decimal("0") else None
+        else:
+            eff_price = None
+
         eff_qty = (
             request.new_quantity
             if request.new_quantity is not None
@@ -1026,9 +1151,27 @@ class AngelOneDirectWriteProvider:
                 )
             shares_int = int(eff_qty)
 
-        px_err = self._validate_price_against_spec(eff_price, None, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+        shares_dec = Decimal(shares_int)
+        if spec is not None and spec.max_qty is not None and shares_dec > spec.max_qty:
+            return self._reject(
+                grant,
+                native_id,
+                "AB9006",
+                f"Amended quantity {shares_dec} exceeds max_qty {spec.max_qty}",
+            )
+        if prior is not None and prior.filled_quantity > Decimal("0"):
+            prior_filled_shares = (
+                prior.filled_quantity * lot_size
+                if prior.quantity_unit == "lots"
+                else prior.filled_quantity
+            )
+            if shares_dec < prior_filled_shares:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB9006",
+                    f"Amended quantity {shares_dec} < filled_quantity {prior_filled_shares}",
+                )
 
         variety = (
             str(
@@ -1050,6 +1193,13 @@ class AngelOneDirectWriteProvider:
             .strip()
             .upper()
         )
+        if variety == "ROBO" or product_type == "BO":
+            return self._reject(
+                grant,
+                native_id,
+                "AB2002",
+                "ROBO (Bracket Order) is blocked on Angel One SmartAPI (error AB2002)",
+            )
         duration = (
             str(
                 ext.get("duration")
@@ -1060,6 +1210,13 @@ class AngelOneDirectWriteProvider:
             .strip()
             .upper()
         )
+        if duration == "IOC" and canon_sym.startswith("MCX:"):
+            return self._reject(
+                grant,
+                native_id,
+                "AB1008",
+                "Official SmartAPI prohibits IOC orders for MCX commodities segment",
+            )
         raw_otype = (
             str(
                 ext.get("new_order_type")
@@ -1075,27 +1232,62 @@ class AngelOneDirectWriteProvider:
         }
         new_otype = otype_map.get(raw_otype, raw_otype)
 
+        if new_otype in {"LIMIT", "STOPLOSS_LIMIT"} and (
+            eff_price is None or eff_price <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "AB9008",
+                f"{new_otype} modification requires positive price > 0",
+            )
+
+        new_trig_dec: Decimal | None = (
+            to_decimal(ext["new_trigger_price"], "0")
+            if ext.get("new_trigger_price") is not None
+            else None
+        )
+        if (
+            new_otype in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}
+            and new_trig_dec is not None
+            and new_trig_dec <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "AB9009",
+                f"{new_otype} modification requires new_trigger_price > 0",
+            )
+
+        px_err = self._validate_price_against_spec(
+            eff_price if new_otype in {"LIMIT", "STOPLOSS_LIMIT"} else None,
+            new_trig_dec,
+            spec,
+        )
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        disc_val, disc_err = self._validate_disclosed_quantity(
+            ext.get("new_disclosed_quantity"),
+            shares_int=shares_int,
+            canon_sym=canon_sym,
+        )
+        if disc_err is not None:
+            return self._reject(grant, native_id, disc_err[0], disc_err[1])
+
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.modify_order(
                     order_id=target_oid,
                     symbol=canon_sym,
                     quantity=shares_int,
-                    price=eff_price,
+                    price=eff_price if eff_price is not None else Decimal("0"),
                     order_type=new_otype,
                     variety=variety,
                     product_type=product_type,
                     duration=duration,
-                    trigger_price=(
-                        to_decimal(ext["new_trigger_price"], "0")
-                        if ext.get("new_trigger_price") is not None
-                        else None
-                    ),
-                    disclosed_quantity=(
-                        int(ext["new_disclosed_quantity"])
-                        if ext.get("new_disclosed_quantity") is not None
-                        else None
-                    ),
+                    trigger_price=new_trig_dec,
+                    disclosed_quantity=disc_val,
                     trading_symbol=tsym,
                 )
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
@@ -1195,18 +1387,38 @@ class AngelOneDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
+        cancel_canon: str | None = None
+        if request.symbol and str(request.symbol).strip():
             try:
                 cancel_canon = self._codec.to_canonical_symbol(request.symbol)
             except ContractError as exc:
                 return self._reject(grant, native_id, "AB1009", exc)
-            if cancel_canon != prior.symbol:
+
+        if prior is not None:
+            if cancel_canon is not None and cancel_canon != prior.symbol:
                 return self._reject(
                     grant,
                     native_id,
                     "ORDER_SYMBOL_MISMATCH",
                     f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
                 )
+            if prior.status not in _ACTIVE_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB1014",
+                    f"Cannot cancel order {target_oid} in terminal status {prior.status.value}",
+                )
+            sym_fb = prior.symbol
+        else:
+            if cancel_canon is None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AB1009",
+                    "SmartAPI cancelOrder for untracked order requires canonical symbol",
+                )
+            sym_fb = cancel_canon
 
         variety = (
             str(
@@ -1217,11 +1429,18 @@ class AngelOneDirectWriteProvider:
             .strip()
             .upper()
         )
+        if variety == "ROBO":
+            return self._reject(
+                grant,
+                native_id,
+                "AB2002",
+                "ROBO (Bracket Order) is blocked on Angel One SmartAPI (error AB2002)",
+            )
 
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.cancel_order(
-                    request.symbol,
+                    sym_fb,
                     target_oid,
                     variety=variety,
                 )
@@ -1257,7 +1476,6 @@ class AngelOneDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid, unique_order_id=resp_uoid)
         )
-        sym_fb = prior.symbol if prior is not None else (request.symbol or "NSE:3045")
         snap = project_angelone_order_snapshot(
             payload,
             route=self.route,

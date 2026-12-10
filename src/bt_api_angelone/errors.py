@@ -416,16 +416,34 @@ def extract_angelone_error_from_exception(
     *,
     binding: CredentialBinding | None = None,
 ) -> AngelOneClassifiedError | None:
-    """Parse JSON body or HTTP 403/429 rate-limit text inside `RequestFailedError`."""
+    """Parse JSON body, HTTP 403/429 rate-limit text, or HTTP 408/5xx ambiguity inside `exc`."""
     raw_text = str(exc).strip()
-    sc = getattr(exc, "status_code", None)
-    if (sc == 403 and "exceeding rate limit" in raw_text.lower()) or sc == 429:
+    raw_lower = raw_text.lower()
+    sc_raw = getattr(exc, "status_code", None)
+    sc = sc_raw if (not isinstance(sc_raw, bool) and isinstance(sc_raw, int)) else None
+
+    if (sc == 403 and "exceeding rate limit" in raw_lower) or sc == 429:
         return AngelOneClassifiedError(
             code=f"HTTP_{sc}_RATE_LIMIT",
             message=redact_angelone_sensitive_data(raw_text, binding),
             unified_code=UnifiedErrorCode.RATE_LIMIT_EXCEEDED,
             definite_reject=True,
             execution_unknown=False,
+            is_auth_error=False,
+        )
+    if (
+        sc == 408
+        or (sc is not None and sc >= 500)
+        or any(tok in raw_lower for tok in ("gateway time-out", "gateway timeout", "maintenance"))
+    ):
+        return AngelOneClassifiedError(
+            code=f"HTTP_{sc}" if sc is not None else "GATEWAY_AMBIGUOUS",
+            message=redact_angelone_sensitive_data(raw_text, binding),
+            unified_code=(
+                UnifiedErrorCode.NETWORK_TIMEOUT if sc == 408 else UnifiedErrorCode.INTERNAL_ERROR
+            ),
+            definite_reject=False,
+            execution_unknown=True,
             is_auth_error=False,
         )
     idx = raw_text.find("{")
