@@ -786,6 +786,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             bal = self._ensure_paper_account_locked(account_id)
             free = bal["free"]
             locked = bal["locked"]
+            total_unrl, long_mv, short_unrl = self._compute_paper_valuation_locked(account_id)
         return (
             BalanceSnapshot(
                 route=self.descriptor.route_key,
@@ -800,6 +801,9 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                     "environment": "paper",
                     "execution_backend": "local_paper",
                     "simulated": True,
+                    "unrealized_pnl": str(total_unrl),
+                    "long_market_value": str(long_mv),
+                    "short_unrealized_pnl": str(short_unrl),
                 },
             ),
         )
@@ -809,7 +813,6 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
         balances = self.fetch_balances(account_id)
         inr = balances[0]
         unrl = to_decimal(inr.venue_extensions.get("unrealized_pnl"), "0")
-        equity = inr.total + unrl
         ext: dict[str, Any] = {
             "exchange": "ANGELONE",
             "environment": self._environment,
@@ -817,7 +820,14 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             "unrealized_pnl": str(unrl),
         }
         if self._active_backend == "local_paper":
+            long_mv = to_decimal(inr.venue_extensions.get("long_market_value"), "0")
+            short_unrl = to_decimal(inr.venue_extensions.get("short_unrealized_pnl"), "0")
+            equity = inr.total + long_mv + short_unrl
+            ext["long_market_value"] = str(long_mv)
+            ext["short_unrealized_pnl"] = str(short_unrl)
             ext["simulated"] = True
+        else:
+            equity = inr.total + unrl
         return AccountSummary(
             route=self.descriptor.route_key,
             account_id=account_id,

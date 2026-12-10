@@ -97,6 +97,14 @@ def _to_shares(qty: Decimal, quantity_unit: str, spec: InstrumentSpec) -> Decima
     return qty * lot if quantity_unit == "lots" else qty
 
 
+def _extract_paper_mark_price(ticker: TickerSnapshot) -> Decimal | None:
+    if ticker.last_price is not None and ticker.last_price > Decimal("0"):
+        return ticker.last_price
+    if ticker.bid_price is not None and ticker.ask_price is not None:
+        return (ticker.bid_price + ticker.ask_price) / Decimal("2")
+    return ticker.bid_price or ticker.ask_price
+
+
 def _validate_paper_disclosed_qty(
     raw_disc: Any,
     *,
@@ -572,6 +580,69 @@ class AngelOnePaperExecutionMixin:
             return f_ord, f_fill
         return working, None
 
+    def _revalue_paper_positions_locked(
+        self,
+        *,
+        canon_symbol: str | None = None,
+        mark_price: Decimal | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        for key, pos in list(self._paper_positions.items()):
+            _acct, sym = key
+            if canon_symbol is not None and sym != canon_symbol:
+                continue
+            eff_mark: Decimal | None = None
+            if mark_price is not None and mark_price > Decimal("0"):
+                eff_mark = mark_price
+            elif sym in self._tickers:
+                eff_mark = _extract_paper_mark_price(self._tickers[sym])
+            if eff_mark is None:
+                eff_mark = pos.mark_price or pos.avg_entry_price
+            if eff_mark is None or pos.avg_entry_price is None:
+                continue
+            spec = self.get_instrument_spec(sym)
+            shares = _to_shares(pos.quantity, pos.quantity_unit, spec)
+            if pos.position_side == "SHORT":
+                unrl = ((pos.avg_entry_price - eff_mark) * shares).quantize(Decimal("0.01"))
+            else:
+                unrl = ((eff_mark - pos.avg_entry_price) * shares).quantize(Decimal("0.01"))
+            self._paper_positions[key] = PositionSnapshot(
+                route=pos.route,
+                account_id=pos.account_id,
+                symbol=pos.symbol,
+                position_side=pos.position_side,
+                quantity=pos.quantity,
+                quantity_unit=pos.quantity_unit,
+                avg_entry_price=pos.avg_entry_price,
+                mark_price=eff_mark,
+                unrealized_pnl=unrl,
+                strategy_id=pos.strategy_id,
+                observed_at_utc=now_utc or pos.observed_at_utc,
+                venue_extensions=dict(pos.venue_extensions),
+            )
+
+    def _compute_paper_valuation_locked(
+        self,
+        account_id: str,
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        self._revalue_paper_positions_locked()
+        total_unrl = Decimal("0.00")
+        long_mv = Decimal("0.00")
+        short_unrl = Decimal("0.00")
+        for (acct, sym), pos in self._paper_positions.items():
+            if acct != account_id:
+                continue
+            spec = self.get_instrument_spec(sym)
+            shares = _to_shares(pos.quantity, pos.quantity_unit, spec)
+            mark = pos.mark_price or pos.avg_entry_price or Decimal("0")
+            unrl = (pos.unrealized_pnl or Decimal("0")).quantize(Decimal("0.01"))
+            total_unrl += unrl
+            if pos.position_side == "LONG":
+                long_mv += (mark * shares).quantize(Decimal("0.01"))
+            elif pos.position_side == "SHORT":
+                short_unrl += unrl
+        return total_unrl, long_mv, short_unrl
+
     def _match_resting_paper_orders_locked(
         self,
         canon_symbol: str,
@@ -585,6 +656,11 @@ class AngelOnePaperExecutionMixin:
             if fill_ev is not None:
                 events.append((updated_ord.strategy_id, updated_ord))
                 events.append((fill_ev.strategy_id, fill_ev))
+        self._revalue_paper_positions_locked(
+            canon_symbol=canon_symbol,
+            mark_price=_extract_paper_mark_price(ticker),
+            now_utc=ticker.observed_at_utc,
+        )
         return events
 
     def _paper_place_order(
