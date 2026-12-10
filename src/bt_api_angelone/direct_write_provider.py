@@ -417,9 +417,16 @@ class AngelOneDirectWriteProvider:
                 found = self._order_id_by_acct_coid.get((account_id, identifier))
                 if found is not None:
                     return found
+                exact_tag_oid = self._order_id_by_tag.get((account_id, identifier))
+                if exact_tag_oid is not None:
+                    return exact_tag_oid
                 tag = derive_angelone_order_tag(identifier)
                 if tag:
-                    return self._order_id_by_tag.get((account_id, tag))
+                    cand_oid = self._order_id_by_tag.get((account_id, tag))
+                    if cand_oid is not None:
+                        tracked_coid = self._coid_by_order_id.get(cand_oid)
+                        if tracked_coid is None or tracked_coid in {identifier, tag}:
+                            return cand_oid
                 return None
             return self._order_id_by_coid.get(identifier)
 
@@ -865,6 +872,22 @@ class AngelOneDirectWriteProvider:
         except ContractError as exc:
             err_code = "AB4008" if "ordertag" in str(exc) else "AB9006"
             return self._reject(grant, native_id, err_code, exc)
+
+        with self._lock:
+            existing_oid = self._order_id_by_acct_coid.get((native_id.account_id, coid))
+            existing_snap = (
+                self._last_order_by_id.get(existing_oid) if existing_oid is not None else None
+            )
+        if existing_snap is not None and existing_snap.status in _ACTIVE_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "DUPLICATE_CLIENT_ORDER_ID",
+                (
+                    f"Active order {existing_snap.order_id} already exists for "
+                    f"client_order_id {coid!r}"
+                ),
+            )
 
         disc_val, disc_err = self._validate_disclosed_quantity(
             ext.get("disclosed_quantity", 0),

@@ -151,3 +151,4 @@ def test_bhs08_open_orders_never_fabricates_sbin_and_account_port_auto_refreshes
         assert len(open_ords) == 1
         assert open_ords[0].order_id == "9002"
         assert open_ords[0].symbol == "NSE:1594"
+    feed.disconnect()

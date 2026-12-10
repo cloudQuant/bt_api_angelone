@@ -736,6 +736,23 @@ class AngelOnePaperExecutionMixin:
             )
 
         with self._lock:
+            existing_oid = self._paper_order_id_by_coid.get((native_id.account_id, coid))
+            existing_snap = (
+                self._paper_orders.get(existing_oid) if existing_oid is not None else None
+            )
+            if existing_snap is not None and existing_snap.status in ACTIVE_PAPER_STATUSES:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="DUPLICATE_CLIENT_ORDER_ID",
+                    error_message=(
+                        f"Active paper order {existing_snap.order_id} already exists for "
+                        f"client_order_id {coid!r}"
+                    ),
+                )
+
             now_utc = datetime.now(UTC)
             bal = self._ensure_paper_account_locked(native_id.account_id)
             eff_qty = Decimal(shares_int) if request.quantity_unit != "lots" else request.quantity

@@ -165,6 +165,7 @@ def test_live_route_driver_remote_wire_11_plus_methods_and_typed_ports() -> None
 
         ev_port = create_angelone_order_position_evidence_port(feed, account_id="A123456")
         assert ev_port.has_authoritative_cut("A123456") is True
+    feed.disconnect()
 
 
 def test_production_write_guard_and_isolated_local_paper_resting_orders() -> None:
@@ -363,3 +364,4 @@ def test_l2_bt_api_discovery_and_execution_integration() -> None:
         assert canceled.status == WriteStatus.SENT
         assert canceled.order is not None
         assert canceled.order.status == OrderLifecycleStatus.CANCELED
+    feed.disconnect()

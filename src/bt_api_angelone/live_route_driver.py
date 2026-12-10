@@ -187,6 +187,7 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
                 self._active_backend = "local_paper"
 
         use_ipv6 = self._options.get("use_ipv6_v2", "").strip().lower() in {"1", "true", "yes"}
+        self._owns_feed: bool = feed is None
         if feed is not None:
             self._feed = feed
         else:
@@ -224,7 +225,8 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             and not uses_mock
             and not allow_prod_write
         ):
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[ANGELONE] Live production writes require options['allow_production_write']='true'"
             )
@@ -1292,7 +1294,9 @@ class AngelOneLiveRouteDriver(AngelOnePaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+            owns_feed = self._owns_feed
+        if owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self
