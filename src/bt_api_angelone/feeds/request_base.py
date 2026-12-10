@@ -38,7 +38,11 @@ from bt_api_base.adapter.transport import (
     RestFeedMixin,
 )
 from bt_api_base.containers.requestdatas.request_data import RequestData
-from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+from bt_api_base.contracts.errors import (
+    CapabilityNotSupportedError,
+    ContractError,
+    WriteAdmissionDeniedError,
+)
 from bt_api_base.error import UnifiedError
 from bt_api_base.exceptions import RequestFailedError
 from bt_api_base.feeds.capability import Capability
@@ -51,13 +55,13 @@ from bt_api_angelone.auth import (
     build_publisher_login_url,
     build_refresh_token_payload,
     build_smartapi_headers,
+    clean_no_control_chars,
     extract_angelone_credentials,
     extract_tokens_from_redirect,
     has_refreshable_angelone_session,
     has_usable_angelone_session,
     is_token_expired_by_ist_midnight,
     normalize_bearer_token,
-    validate_no_control_chars,
 )
 from bt_api_angelone.environment import AngelOneEndpointProfile, AngelOneEnvironment
 from bt_api_angelone.errors import AngelOneErrorTranslator, is_angelone_payload_success
@@ -338,6 +342,9 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             )
             self._sync_transport = sync_transport
             self._async_transport = async_transport
+            self._timeout_sec = timeout_sec
+            self._max_read_retries = max_read_retries
+            self._async_http_engine: AsyncHttpEngine | None = None
             self.http_engine = HttpEngine(
                 venue="ANGELONE",
                 base_url=self._profile.rest_base_url,
@@ -346,15 +353,6 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 rate_limiter=self._rate_limiter,
                 binding=self._credential_binding,
                 transport=sync_transport,
-            )
-            self.async_http_engine = AsyncHttpEngine(
-                venue="ANGELONE",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
             )
             self._is_closed = False
             self._connected = True
@@ -405,6 +403,21 @@ class AngelOneRequestData(Feed, RestFeedMixin):
             client_public_ip=str(kwargs.get("client_public_ip") or "127.0.0.1"),
             mac_address=str(kwargs.get("mac_address") or "00:00:00:00:00:00"),
         )
+
+    @property
+    def async_http_engine(self) -> AsyncHttpEngine:
+        with self._session_lock:
+            if self._async_http_engine is None:
+                self._async_http_engine = AsyncHttpEngine(
+                    venue="ANGELONE",
+                    base_url=self._profile.rest_base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=self._max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=self._credential_binding,
+                    transport=self._async_transport,
+                )
+            return self._async_http_engine
 
     @property
     def credential_binding(self) -> CredentialBinding:
@@ -474,7 +487,11 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         self._connected = False
         self._is_closed = True
         self.http_engine.close()
-        await self.async_http_engine.aclose()
+        with self._session_lock:
+            async_engine = self._async_http_engine
+        if async_engine is not None:
+            await async_engine.aclose()
+        super().disconnect()
 
     def get_environment_info(self) -> dict[str, Any]:
         return {
@@ -510,9 +527,25 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         if isinstance(tracker, WireEntryTracker):
             tracker.entered = True
 
-    def _build_headers(self, *, include_authorization: bool = True) -> dict[str, str]:
+    def _build_headers(
+        self,
+        *,
+        include_authorization: bool = True,
+        allow_expired_token: bool = False,
+    ) -> dict[str, str]:
         with self._session_lock:
             binding = self._credential_binding
+            issued_at = self._token_issued_at_utc
+        if (
+            include_authorization
+            and not allow_expired_token
+            and issued_at is not None
+            and is_token_expired_by_ist_midnight(issued_at, now_utc=datetime.now(UTC))
+        ):
+            raise WriteAdmissionDeniedError(
+                "[ANGELONE] SmartAPI JWT session expired at daily 00:00 IST midnight; "
+                "call refresh_tokens() or generate_session()"
+            )
         return build_smartapi_headers(
             binding,
             device_meta=self._device_meta,
@@ -530,6 +563,7 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         extra_data: Mapping[str, Any] | None = None,
         operation_kind: OperationKind = "read",
         include_authorization: bool = True,
+        allow_expired_token: bool = False,
         client_order_id: str | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
@@ -549,7 +583,10 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 else f"/{endpoint_key_or_path}"
             )
 
-        headers = self._build_headers(include_authorization=include_authorization)
+        headers = self._build_headers(
+            include_authorization=include_authorization,
+            allow_expired_token=allow_expired_token,
+        )
         spec = EndpointSpec(
             method=resolved_method.upper(),
             path=resolved_path,
@@ -585,6 +622,7 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         extra_data: Mapping[str, Any] | None = None,
         operation_kind: OperationKind = "read",
         include_authorization: bool = True,
+        allow_expired_token: bool = False,
         client_order_id: str | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
@@ -604,7 +642,10 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 else f"/{endpoint_key_or_path}"
             )
 
-        headers = self._build_headers(include_authorization=include_authorization)
+        headers = self._build_headers(
+            include_authorization=include_authorization,
+            allow_expired_token=allow_expired_token,
+        )
         spec = EndpointSpec(
             method=resolved_method.upper(),
             path=resolved_path,
@@ -645,7 +686,13 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 "GET",
                 self._profile.scrip_master_url,
                 headers={"Accept": "application/json"},
+                follow_redirects=False,
             ) as resp:
+                if 300 <= resp.status_code < 400:
+                    raise ContractError(
+                        "[ANGELONE] Refusing HTTP redirect on OpenAPIScripMaster.json "
+                        f"(HTTP {resp.status_code})"
+                    )
                 if resp.status_code >= 400:
                     raise RequestFailedError(
                         venue="ANGELONE",
@@ -734,20 +781,22 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         with self._session_lock:
             extra = dict(self._credential_binding.extra_secrets)
             meta = dict(self._credential_binding.public_metadata)
-            if jwt_token is not None and jwt_token.strip():
-                extra["jwt_token"] = normalize_bearer_token(jwt_token)
-            if refresh_token is not None and refresh_token.strip():
-                extra["refresh_token"] = validate_no_control_chars(
-                    refresh_token.strip(), field_name="refresh_token"
-                )
-            if feed_token is not None and feed_token.strip():
-                extra["feed_token"] = validate_no_control_chars(
-                    feed_token.strip(), field_name="feed_token"
-                )
-            if client_code is not None and client_code.strip():
-                meta["client_code"] = validate_no_control_chars(
-                    client_code.strip().upper(), field_name="client_code"
-                )
+            if jwt_token is not None:
+                jwt_clean = clean_no_control_chars(jwt_token, field_name="jwt_token")
+                if jwt_clean:
+                    extra["jwt_token"] = normalize_bearer_token(jwt_token)
+            if refresh_token is not None:
+                rt_clean = clean_no_control_chars(refresh_token, field_name="refresh_token")
+                if rt_clean:
+                    extra["refresh_token"] = rt_clean
+            if feed_token is not None:
+                ft_clean = clean_no_control_chars(feed_token, field_name="feed_token")
+                if ft_clean:
+                    extra["feed_token"] = ft_clean
+            if client_code is not None:
+                cc_clean = clean_no_control_chars(client_code, field_name="client_code").upper()
+                if cc_clean:
+                    meta["client_code"] = cc_clean
             self._credential_binding = CredentialBinding(
                 venue="ANGELONE",
                 api_key=self._credential_binding.api_key,
@@ -757,8 +806,9 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 public_metadata=meta,
             )
             self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
-            if extra.get("jwt_token"):
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
+            if jwt_token is not None and extra.get("jwt_token"):
                 self._token_issued_at_utc = datetime.now(UTC)
 
     def _clear_session_tokens(self) -> None:
@@ -776,7 +826,8 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 public_metadata=dict(self._credential_binding.public_metadata),
             )
             self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
             self._token_issued_at_utc = None
 
     def generate_session(
@@ -790,14 +841,17 @@ class AngelOneRequestData(Feed, RestFeedMixin):
         """Call official `POST /rest/auth/angelbroking/user/v1/loginByPassword`."""
         with self._session_lock:
             binding = self._credential_binding
-        cc = client_code or self.client_code
+        cc = client_code if client_code is not None else self.client_code
         pwd = (
             password
-            or str(binding.extra_secrets.get("password") or "")
-            or (binding.passphrase or "")
-            or (binding.api_secret or "")
+            if password is not None
+            else (
+                str(binding.extra_secrets.get("password") or "")
+                or (binding.passphrase or "")
+                or (binding.api_secret or "")
+            )
         )
-        totp_val = totp or str(binding.extra_secrets.get("totp") or "")
+        totp_val = totp if totp is not None else str(binding.extra_secrets.get("totp") or "")
         body = build_login_payload(
             client_code=cc,
             password=pwd,
@@ -831,15 +885,14 @@ class AngelOneRequestData(Feed, RestFeedMixin):
 
         Rotates and updates `jwt_token`, `refresh_token`, and `feed_token` atomically.
         """
-        with self._session_lock:
-            has_jwt = bool(self._credential_binding.extra_secrets.get("jwt_token"))
-        rt = refresh_token or self.refresh_token
+        has_valid_jwt = self.has_credentials()
+        rt = refresh_token if refresh_token is not None else self.refresh_token
         body = build_refresh_token_payload(rt)
         resp = self.request(
             "generate_tokens",
             body=body,
             operation_kind="write",
-            include_authorization=has_jwt,
+            include_authorization=has_valid_jwt,
         )
         raw = resp.get_input_data()
         if isinstance(raw, Mapping) and is_angelone_payload_success(raw):
@@ -854,16 +907,14 @@ class AngelOneRequestData(Feed, RestFeedMixin):
 
     def get_profile(self, *, refresh_token: str | None = None) -> RequestData:
         """Call official `GET /rest/secure/angelbroking/user/v1/getProfile`."""
-        rt = refresh_token or self.refresh_token
+        rt = refresh_token if refresh_token is not None else self.refresh_token
         params = {"refreshToken": rt} if rt else None
         return self.request("get_profile", params=params, operation_kind="read")
 
     def logout_session(self, *, client_code: str | None = None) -> RequestData:
         """Call official `POST /rest/secure/angelbroking/user/v1/logout` and clear active JWT."""
-        cc = validate_no_control_chars(
-            str(client_code or self.client_code or "").strip().upper(),
-            field_name="clientcode",
-        )
+        raw_cc = client_code if client_code is not None else self.client_code
+        cc = clean_no_control_chars(raw_cc, field_name="clientcode").upper()
         if not cc:
             raise ContractError("[ANGELONE] clientcode is required for logout")
         try:
@@ -872,6 +923,7 @@ class AngelOneRequestData(Feed, RestFeedMixin):
                 body={"clientcode": cc},
                 operation_kind="write",
                 include_authorization=True,
+                allow_expired_token=True,
             )
         finally:
             self._clear_session_tokens()
