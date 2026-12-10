@@ -35,10 +35,17 @@ from bt_api_base.contracts.errors import (
 from bt_api_base.contracts.models import InstrumentSpec, OrderRequest
 from bt_api_base.contracts.plugins import VenueNormalizationSpec
 
+from bt_api_angelone.auth import clean_no_control_chars
+
 _IST = ZoneInfo("Asia/Kolkata")
 _PAISE_DIVISOR = Decimal("100")
 _CDS_DIVISOR = Decimal("10000000")
 _MAX_VALID_EPOCH_SECONDS = 253_402_300_799.0  # 9999-12-31T23:59:59Z
+_MAX_DECIMAL_INPUT_LEN = 128
+_MAX_DECIMAL_ADJUSTED_EXP = 38
+_MAX_DECIMAL_RAW_EXP = 64
+_SCI_EXP_RE = re.compile(r"[eE][+-]?(\d+)$")
+_FILL_ID_TOKEN_RE = re.compile(r"\d+|\D+")
 _TAG_ALNUM_RE = re.compile(r"^[A-Za-z0-9_-]{1,19}$")
 _TIME_ONLY_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
 _NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
@@ -90,6 +97,7 @@ __all__ = [
     "ALLOWED_ANGELONE_QUANTITY_UNITS",
     "ANGELONE_MAX_ORDERTAG_LEN",
     "TIMEFRAME_TO_ANGELONE_INTERVAL",
+    "angelone_fill_id_sort_key",
     "build_angelone_normalization_spec",
     "derive_angelone_order_tag",
     "format_angelone_candle_ist",
@@ -116,18 +124,31 @@ def build_angelone_normalization_spec() -> VenueNormalizationSpec:
     )
 
 
+def _enforce_safe_decimal_bounds(dec: Decimal, raw: Any) -> Decimal:
+    if not dec.is_finite():
+        raise ContractError(f"[ANGELONE] Non-finite numeric value {raw!r}")
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int) or abs(exp) > _MAX_DECIMAL_RAW_EXP:
+        raise ContractError(f"[ANGELONE] Decimal exponent out of safe bounds: {raw!r}")
+    if dec != Decimal("0") and abs(dec.adjusted()) > _MAX_DECIMAL_ADJUSTED_EXP:
+        raise ContractError(f"[ANGELONE] Decimal magnitude out of safe bounds: {raw!r}")
+    return dec
+
+
 def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
-    """Convert numeric/string input to exact finite `Decimal` (tolerates `'- 2235.80'`)."""
+    """Convert numeric/string input to exact bounded finite `Decimal` (tolerates `'- 2235.80'`)."""
     if raw is None or isinstance(raw, bool):
         if default is None:
             raise ContractError(f"[ANGELONE] Cannot convert {raw!r} to Decimal")
         return Decimal(default)
     if isinstance(raw, Decimal):
-        if not raw.is_finite():
-            raise ContractError(f"[ANGELONE] Non-finite Decimal value: {raw!r}")
-        return raw
+        return _enforce_safe_decimal_bounds(raw, raw)
     if isinstance(raw, int):
-        return Decimal(raw)
+        if raw != 0 and len(str(abs(raw))) > (_MAX_DECIMAL_ADJUSTED_EXP + 1):
+            raise ContractError(f"[ANGELONE] Integer magnitude out of safe bounds: {raw!r}")
+        return _enforce_safe_decimal_bounds(Decimal(raw), raw)
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ContractError(f"[ANGELONE] Non-finite numeric value {raw!r}")
     text = str(raw) if isinstance(raw, float) else str(raw).strip()
     # Official SmartAPI `getPosition` docs show `"netvalue": "- 2235.80"` with space after minus
     if text.startswith("- ") or text.startswith("+ "):
@@ -137,15 +158,22 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
         if default is None:
             raise ContractError("[ANGELONE] Empty string cannot convert to Decimal")
         return Decimal(default)
+    if len(text) > _MAX_DECIMAL_INPUT_LEN:
+        raise ContractError(
+            f"[ANGELONE] Numeric string exceeds {_MAX_DECIMAL_INPUT_LEN}-char safety bound"
+        )
+    sci_match = _SCI_EXP_RE.search(text)
+    if sci_match is not None:
+        exp_digits = sci_match.group(1)
+        if len(exp_digits) > 4 or int(exp_digits) > _MAX_DECIMAL_RAW_EXP:
+            raise ContractError(f"[ANGELONE] Decimal exponent out of safe bounds: {raw!r}")
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
         if default is None:
             raise ContractError(f"[ANGELONE] Invalid Decimal text {raw!r}") from exc
         return Decimal(default)
-    if not dec.is_finite():
-        raise ContractError(f"[ANGELONE] Non-finite numeric value {raw!r}")
-    return dec
+    return _enforce_safe_decimal_bounds(dec, raw)
 
 
 def scaled_raw_price_to_inr(
@@ -347,11 +375,19 @@ def derive_angelone_order_tag(
     return f"AO{digest}"
 
 
+def angelone_fill_id_sort_key(fill_id: str) -> tuple[tuple[int, int, str], ...]:
+    """Natural alphanumeric sort key so `'TRD-9' < 'TRD-10'` and `'9' < '10'`."""
+    tokens = _FILL_ID_TOKEN_RE.findall(str(fill_id or "").strip())
+    return tuple((0, int(tok), tok) if tok.isdigit() else (1, 0, tok) for tok in tokens)
+
+
 def parse_angelone_fills_cursor(cursor: str | None) -> tuple[int, str]:
     """Parse `<epoch_ms>:<fill_id>` cursor for monotonic fill pagination."""
-    if cursor is None or not cursor.strip():
+    if cursor is None:
         return (0, "")
-    raw = cursor.strip()
+    raw = clean_no_control_chars(cursor, field_name="cursor")
+    if not raw:
+        return (0, "")
     if ":" not in raw:
         raise ContractError(
             f"[ANGELONE] Invalid fills cursor {cursor!r}; expected '<epoch_ms>:<fill_id>'"
@@ -377,6 +413,4 @@ def is_fill_after_cursor(
         return True
     if exec_ms < cursor_ms:
         return False
-    if fill_id.isdigit() and cursor_fid.isdigit():
-        return int(fill_id) > int(cursor_fid)
-    return fill_id > cursor_fid
+    return angelone_fill_id_sort_key(fill_id) > angelone_fill_id_sort_key(cursor_fid)
