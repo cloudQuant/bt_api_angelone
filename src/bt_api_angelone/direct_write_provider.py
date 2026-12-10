@@ -196,8 +196,15 @@ def project_angelone_order_snapshot(
     force_status: OrderLifecycleStatus | None = None,
     is_place_ack: bool = False,
     symbol_by_trading_symbol: Mapping[str, str] | None = None,
+    lot_size: Decimal = Decimal("1"),
 ) -> OrderSnapshot:
-    """Project a SmartAPI REST or Order-WS order payload into an immutable `OrderSnapshot`."""
+    """Project a SmartAPI REST or Order-WS order payload into a canonical `shares` `OrderSnapshot`.
+
+    Official SmartAPI REST & Order-WS wire payloads report `quantity` and `filledshares` in native
+    `shares` (contracts/shares, matching `InstrumentSpec.native_quantity_unit == "shares"`). Any
+    caller-supplied `fallback_qty`/`fallback_filled_qty` expressed in `"lots"` is scaled once into
+    `"shares"` so `OrderSnapshot` never mixes wire share counts with `"lots"` unit tags.
+    """
     row, ws_code = extract_angelone_order_row(payload, target_order_id=fallback_order_id)
     exch = str(row.get("exchange") or "").strip().upper()
     tok = _clean_id(row.get("symboltoken"))
@@ -237,16 +244,23 @@ def project_angelone_order_snapshot(
         side = fallback_side
 
     o_type = _map_order_type(row.get("ordertype"), fallback_order_type)
-    orig_qty = (
-        to_decimal(row.get("quantity"), "0")
-        if row.get("quantity") not in (None, "")
-        else (fallback_qty if fallback_qty is not None else Decimal("0"))
-    )
-    filled_qty = (
-        to_decimal(row.get("filledshares"), "0")
-        if row.get("filledshares") not in (None, "")
-        else (fallback_filled_qty if fallback_filled_qty is not None else Decimal("0"))
-    )
+    eff_lot = lot_size if lot_size > Decimal("0") else Decimal("1")
+    if eff_lot == Decimal("1") and row.get("lotsize") not in (None, ""):
+        row_lot = to_decimal(row.get("lotsize"), "1")
+        if row_lot > Decimal("0"):
+            eff_lot = row_lot
+
+    if row.get("quantity") not in (None, ""):
+        orig_qty = to_decimal(row.get("quantity"), "0")
+    else:
+        fb_qty = fallback_qty if fallback_qty is not None else Decimal("0")
+        orig_qty = fb_qty * eff_lot if fallback_quantity_unit == "lots" else fb_qty
+
+    if row.get("filledshares") not in (None, ""):
+        filled_qty = to_decimal(row.get("filledshares"), "0")
+    else:
+        fb_fill = fallback_filled_qty if fallback_filled_qty is not None else Decimal("0")
+        filled_qty = fb_fill * eff_lot if fallback_quantity_unit == "lots" else fb_fill
 
     price: Decimal | None = None
     if row.get("price") not in (None, ""):
@@ -317,7 +331,7 @@ def project_angelone_order_snapshot(
         status=status,
         quantity=orig_qty,
         filled_quantity=filled_qty,
-        quantity_unit=fallback_quantity_unit,
+        quantity_unit="shares",
         price=price,
         avg_fill_price=avg_fill_px,
         position_effect=position_effect,
@@ -990,7 +1004,11 @@ class AngelOneDirectWriteProvider:
             )
         eff_oid = oid or (uoid or "")
 
-        # CRITICAL: Order status at placeOrder time is SUBMITTED, never fake FILLED!
+        # CRITICAL: Order status at placeOrder time is SUBMITTED, never fake FILLED,
+        # and tracked snapshots are normalized to canonical `shares`!
+        lot_sz = (
+            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
+        )
         snap = project_angelone_order_snapshot(
             payload,
             route=self.route,
@@ -1002,16 +1020,15 @@ class AngelOneDirectWriteProvider:
             strategy_id=request.strategy_id,
             fallback_side=request.side,
             fallback_order_type=request.order_type,
-            fallback_qty=(
-                Decimal(shares_int) if request.quantity_unit != "lots" else request.quantity
-            ),
-            fallback_quantity_unit=request.quantity_unit,
+            fallback_qty=Decimal(shares_int),
+            fallback_quantity_unit="shares",
             fallback_price=request.price,
             fallback_filled_qty=Decimal("0"),
             position_effect=request.position_effect,
             force_status=OrderLifecycleStatus.SUBMITTED,
             is_place_ack=True,
             symbol_by_trading_symbol=self._reverse_trading_symbol_map(),
+            lot_size=lot_sz,
         )
         self._record_tracked_order(
             oid_str=eff_oid,
@@ -1051,6 +1068,14 @@ class AngelOneDirectWriteProvider:
                 native_id,
                 "AB1013",
                 "SmartAPI modifyOrder requires orderid (or tracked client_order_id)",
+            )
+
+        if request.quantity_unit is not None and request.quantity_unit not in {"shares", "lots"}:
+            return self._reject(
+                grant,
+                native_id,
+                "AB9006",
+                f"Unsupported quantity_unit {request.quantity_unit!r}; expected 'shares' or 'lots'",
             )
 
         try:
@@ -1116,13 +1141,21 @@ class AngelOneDirectWriteProvider:
         else:
             eff_price = None
 
-        eff_qty = (
-            request.new_quantity
-            if request.new_quantity is not None
-            else (
-                prior.quantity if prior is not None else to_decimal(remote_row.get("quantity"), "0")
-            )
+        lot_size = (
+            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
         )
+        if request.new_quantity is not None:
+            eff_qty = request.new_quantity
+            q_unit: QuantityUnit = (
+                request.quantity_unit if request.quantity_unit is not None else "shares"
+            )
+        elif prior is not None:
+            eff_qty = prior.quantity
+            q_unit = prior.quantity_unit
+        else:
+            eff_qty = to_decimal(remote_row.get("quantity"), "0")
+            q_unit = "shares"
+
         if eff_qty <= Decimal("0") or eff_qty != eff_qty.to_integral_value():
             return self._reject(
                 grant,
@@ -1131,14 +1164,6 @@ class AngelOneDirectWriteProvider:
                 f"Amended quantity must be a positive integer, got {eff_qty}",
             )
 
-        lot_size = (
-            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
-        )
-        q_unit: QuantityUnit = (
-            request.quantity_unit
-            if request.quantity_unit is not None
-            else (prior.quantity_unit if prior is not None else "shares")
-        )
         if q_unit == "lots":
             shares_int = int(eff_qty * lot_size)
         else:
@@ -1159,6 +1184,7 @@ class AngelOneDirectWriteProvider:
                 "AB9006",
                 f"Amended quantity {shares_dec} exceeds max_qty {spec.max_qty}",
             )
+        prior_filled_shares = Decimal("0")
         if prior is not None and prior.filled_quantity > Decimal("0"):
             prior_filled_shares = (
                 prior.filled_quantity * lot_size
@@ -1333,14 +1359,15 @@ class AngelOneDirectWriteProvider:
             strategy_id=strat_out,
             fallback_side=prior.side if prior is not None else OrderSide.BUY,
             fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
-            fallback_qty=eff_qty,
-            fallback_quantity_unit=q_unit,
+            fallback_qty=shares_dec,
+            fallback_quantity_unit="shares",
             fallback_price=eff_price,
-            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_filled_qty=prior_filled_shares,
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             force_status=prior.status if prior is not None else OrderLifecycleStatus.OPEN,
             symbol_by_trading_symbol=self._reverse_trading_symbol_map(),
+            lot_size=lot_size,
         )
         self._record_tracked_order(
             oid_str=target_oid,
@@ -1476,6 +1503,10 @@ class AngelOneDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid, unique_order_id=resp_uoid)
         )
+        spec = self._spec_resolver(sym_fb) if self._spec_resolver is not None else None
+        lot_sz = (
+            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
+        )
         snap = project_angelone_order_snapshot(
             payload,
             route=self.route,
@@ -1495,6 +1526,7 @@ class AngelOneDirectWriteProvider:
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             force_status=OrderLifecycleStatus.CANCELED,
             symbol_by_trading_symbol=self._reverse_trading_symbol_map(),
+            lot_size=lot_sz,
         )
         self._record_tracked_order(
             oid_str=target_oid,
